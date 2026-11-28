@@ -39,9 +39,15 @@ async function testComplete() {
     });
 
     target.on('requestfailed', req => {
-      if (!req.url().includes('google-analytics') && !req.url().includes('googletagmanager')) {
-        failedRequests.push({ url: req.url(), error: req.failure()?.errorText });
-        console.log(`[REQ FAILED]: ${req.url()} (${req.failure()?.errorText})`);
+      const url = new URL(req.url());
+      const error = req.failure()?.errorText;
+      // Navigating between confirmation states cancels unfinished external font
+      // downloads. Preserve strict failures for application/API/image requests.
+      const expectedCancelledFont = url.hostname === 'fonts.gstatic.com' &&
+        url.pathname.endsWith('.woff2') && error === 'net::ERR_ABORTED';
+      if (!expectedCancelledFont && !req.url().includes('google-analytics') && !req.url().includes('googletagmanager')) {
+        failedRequests.push({ url: req.url(), error });
+        console.log(`[REQ FAILED]: ${req.url()} (${error})`);
       }
     });
 
