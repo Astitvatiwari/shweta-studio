@@ -11,29 +11,67 @@ async function testComplete() {
   }
 
   const browser = await chromium.launch({ headless: true });
-  const page = await browser.newPage();
+  const browserContext = await browser.newContext();
+  const page = await browserContext.newPage();
 
   const failedRequests = [];
   const consoleErrors = [];
+  const expectedRetryableVerification503ByPage = new WeakMap();
+  let expectedUnavailableOrder404ConsoleError = false;
 
-  page.on('console', msg => {
-    if (msg.type() === 'error') consoleErrors.push(msg.text());
-    console.log(`[BROWSER ${msg.type().toUpperCase()}]:`, msg.text());
-  });
+  const watchBrowserPage = target => {
+    target.on('console', msg => {
+      if (msg.type() === 'error') {
+        const retryableState = expectedRetryableVerification503ByPage.get(target);
+        const expectedRetryableVerificationConsoleError = retryableState?.consolePending &&
+          /Failed to load resource: the server responded with a status of 503 \(Service Unavailable\)/i.test(msg.text());
+        const expectedUnavailableOrder404 = expectedUnavailableOrder404ConsoleError &&
+          /Failed to load resource: the server responded with a status of 404/i.test(msg.text());
+        if (expectedRetryableVerificationConsoleError) {
+          retryableState.consolePending = false;
+        } else if (expectedUnavailableOrder404) {
+          expectedUnavailableOrder404ConsoleError = false;
+        } else {
+          consoleErrors.push(msg.text());
+        }
+      }
+      console.log(`[BROWSER ${msg.type().toUpperCase()}]:`, msg.text());
+    });
 
-  page.on('requestfailed', req => {
-    if (!req.url().includes('google-analytics') && !req.url().includes('googletagmanager')) {
-      failedRequests.push({ url: req.url(), error: req.failure()?.errorText });
-      console.log(`[REQ FAILED]: ${req.url()} (${req.failure()?.errorText})`);
-    }
-  });
+    target.on('requestfailed', req => {
+      const url = new URL(req.url());
+      const error = req.failure()?.errorText;
+      // Navigating between confirmation states cancels unfinished external font
+      // downloads. Preserve strict failures for application/API/image requests.
+      const expectedCancelledFont = url.hostname === 'fonts.gstatic.com' &&
+        url.pathname.endsWith('.woff2') && error === 'net::ERR_ABORTED';
+      if (!expectedCancelledFont && !req.url().includes('google-analytics') && !req.url().includes('googletagmanager')) {
+        failedRequests.push({ url: req.url(), error });
+        console.log(`[REQ FAILED]: ${req.url()} (${error})`);
+      }
+    });
 
-  page.on('response', res => {
-    if (res.status() >= 400 && !res.url().includes('google-analytics') && !res.url().includes('googletagmanager')) {
-      failedRequests.push({ url: res.url(), status: res.status() });
-      console.log(`[NET ERROR]: ${res.status()} ${res.url()}`);
-    }
-  });
+    target.on('response', res => {
+      const responseUrl = new URL(res.url());
+      const retryableState = expectedRetryableVerification503ByPage.get(target);
+      const expectedRetryableVerificationResponse = res.status() === 503 &&
+        res.request().method() === 'POST' &&
+        responseUrl.pathname === '/api/checkout/verify-payment' &&
+        retryableState?.responsePending;
+      if (expectedRetryableVerificationResponse) {
+        retryableState.responsePending = false;
+        retryableState.consolePending = true;
+      }
+      const expectedMissingOrder = res.status() === 404 &&
+        /\/api\/checkout\/order-status\?orderId=ORD-BROWSER-MISSING(?:&|$)/.test(res.url());
+      if (expectedMissingOrder) expectedUnavailableOrder404ConsoleError = true;
+      if (res.status() >= 400 && !expectedMissingOrder && !expectedRetryableVerificationResponse && !res.url().includes('google-analytics') && !res.url().includes('googletagmanager')) {
+        failedRequests.push({ url: res.url(), status: res.status() });
+        console.log(`[NET ERROR]: ${res.status()} ${res.url()}`);
+      }
+    });
+  };
+  watchBrowserPage(page);
 
   try {
     console.log('\n--- 1. Testing paintings.html ---');
@@ -165,7 +203,199 @@ async function testComplete() {
     }
     console.log(`All ${cartPageThumbs.length} cart.html thumbnails loaded visibly!`);
 
-    console.log('\n--- 6. Checking errors summary ---');
+    console.log('\n--- 6. Testing checkout cancellation and demo completion ---');
+    await page.goto('http://localhost:3000/checkout.html', { waitUntil: 'networkidle' });
+    const checkoutForm = page.locator('#checkout-form');
+    if (await checkoutForm.count() === 0) {
+      throw new Error('Checkout form did not load for the populated cart.');
+    }
+
+    const customer = {
+      name: 'Browser Regression',
+      email: 'browser-regression@example.test',
+      phone: '+919876543210',
+      address: '10 Test Street',
+      city: 'Agra',
+      state: 'Uttar Pradesh',
+      postalCode: '282001'
+    };
+    for (const [field, value] of Object.entries(customer)) {
+      await page.locator(`#checkout-form [name="${field}"]`).fill(value);
+    }
+
+    // Wrap the real demo order response with a test Razorpay order ID, then
+    // simulate closing the payment modal to exercise the actual cancel route.
+    await page.route('**/api/checkout/create-order', async route => {
+      const response = await route.fetch();
+      const data = await response.json();
+      if (!response.ok || !data.order?.orderId) {
+        await route.fulfill({ response, json: data });
+        return;
+      }
+      if (Object.hasOwn(data.order, 'customer')) {
+        throw new Error('Public checkout response exposed customer details.');
+      }
+      await route.fulfill({
+        response,
+        json: { ...data, razorpayOrderId: 'order_test_browser_cancel', keyId: 'rzp_test_browser' }
+      });
+    });
+    await page.evaluate(() => {
+      window.Razorpay = function (options) {
+        window.__testRazorpayPrefill = options.prefill;
+        this.open = () => options.modal.ondismiss();
+      };
+    });
+    const cancellationResponsePromise = page.waitForResponse(
+      response => response.url().endsWith('/api/checkout/cancel-order'),
+      { timeout: 15000 }
+    );
+    await page.locator('#btn-submit-order').click();
+    const cancellationResponse = await cancellationResponsePromise;
+    if (!cancellationResponse.ok()) {
+      throw new Error(`Payment cancellation API returned HTTP ${cancellationResponse.status()}.`);
+    }
+    await page.locator('#checkout-status-message').getByText(/Payment window was closed/i).waitFor();
+    const gatewayPrefill = await page.evaluate(() => window.__testRazorpayPrefill);
+    if (gatewayPrefill.name !== customer.name || gatewayPrefill.email !== customer.email || gatewayPrefill.contact !== customer.phone) {
+      throw new Error('Razorpay prefill did not use the checkout form details.');
+    }
+    await page.unroute('**/api/checkout/create-order');
+
+    // A retryable provider verification response must lead to a neutral
+    // pending state, never a false signature failure or confirmed receipt.
+    const retryablePaymentPage = await browserContext.newPage();
+    watchBrowserPage(retryablePaymentPage);
+    await retryablePaymentPage.route('**/api/checkout/create-order', async route => {
+      const response = await route.fetch();
+      const data = await response.json();
+      await route.fulfill({ response, json: {
+        ...data, razorpayOrderId: 'order_test_browser_pending', keyId: 'rzp_test_browser'
+      } });
+    });
+    await retryablePaymentPage.route('**/api/checkout/verify-payment', route => route.fulfill({
+      status: 503,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: false, retryable: true, error: 'Payment verification is temporarily unavailable.' })
+    }));
+    await retryablePaymentPage.route('**/api/checkout/order-status**', route => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, status: 'payment_pending' })
+    }));
+    expectedRetryableVerification503ByPage.set(retryablePaymentPage, {
+      responsePending: true,
+      consolePending: false
+    });
+    await retryablePaymentPage.goto('http://localhost:3000/checkout.html', { waitUntil: 'networkidle' });
+    await retryablePaymentPage.evaluate(() => {
+      window.Razorpay = function (options) {
+        this.open = () => options.handler({
+          razorpay_order_id: 'order_test_browser_pending',
+          razorpay_payment_id: 'pay_test_browser_pending',
+          razorpay_signature: 'a'.repeat(64)
+        });
+      };
+    });
+    for (const [field, value] of Object.entries(customer)) {
+      await retryablePaymentPage.locator(`#checkout-form [name="${field}"]`).fill(value);
+    }
+    await retryablePaymentPage.locator('#btn-submit-order').click();
+    await retryablePaymentPage.getByRole('heading', { name: 'Payment Pending' }).waitFor();
+    if (await retryablePaymentPage.locator('#confirm-receipt').isVisible()) {
+      throw new Error('Retryable payment verification incorrectly displayed a confirmed receipt.');
+    }
+    const pendingCopy = await retryablePaymentPage.locator('#confirm-status-description').innerText();
+    if (!/Do not submit another payment/i.test(pendingCopy)) {
+      throw new Error('Pending payment state did not instruct the customer to avoid a duplicate payment.');
+    }
+    await retryablePaymentPage.close();
+
+    // Finish checkout in a second tab in the same browser context. Keeping the
+    // cancellation tab alive lets Chromium finish any remaining modal requests.
+    const checkoutSuccessPage = await browserContext.newPage();
+    watchBrowserPage(checkoutSuccessPage);
+    // The retryable verification case intentionally leaves its real synthetic
+    // checkout hold active. Use a different artwork for the independent demo
+    // checkout so this browser regression does not compete with that hold.
+    await checkoutSuccessPage.goto('http://localhost:3000/paintings.html', { waitUntil: 'networkidle' });
+    await checkoutSuccessPage.evaluate(() => localStorage.removeItem('shweta_studio_cart_v1'));
+    const isolatedArtworkButton = checkoutSuccessPage.locator('button[onclick*="SS-PT-002"][onclick*="handleCardAddToCart"]').first();
+    if (await isolatedArtworkButton.count() === 0) {
+      throw new Error('Independent demo checkout artwork SS-PT-002 was not available in the browser fixture.');
+    }
+    const isolatedInventoryResponse = checkoutSuccessPage.waitForResponse(response => {
+      const url = new URL(response.url());
+      return response.request().method() === 'GET' && url.pathname === '/api/inventory/SS-PT-002';
+    });
+    await isolatedArtworkButton.click();
+    const inventoryResponse = await isolatedInventoryResponse;
+    if (!inventoryResponse.ok()) {
+      throw new Error(`Independent artwork inventory verification returned HTTP ${inventoryResponse.status()}.`);
+    }
+    await checkoutSuccessPage.waitForFunction(() => {
+      const cart = JSON.parse(localStorage.getItem('shweta_studio_cart_v1') || '[]');
+      return cart.some(item => item.inventoryCode === 'SS-PT-002' && item.purchaseType === 'original');
+    });
+    await checkoutSuccessPage.goto('http://localhost:3000/checkout.html', { waitUntil: 'networkidle' });
+    for (const [field, value] of Object.entries(customer)) {
+      await checkoutSuccessPage.locator(`#checkout-form [name="${field}"]`).fill(value);
+    }
+    await checkoutSuccessPage.locator('#btn-submit-order').click();
+    await checkoutSuccessPage.getByRole('heading', { name: 'Test Checkout' }).waitFor();
+    const confirmationUrl = new URL(checkoutSuccessPage.url());
+    if (!confirmationUrl.pathname.endsWith('/order-confirmation.html') || confirmationUrl.search) {
+      throw new Error('Demo checkout did not reach confirmation with the order reference removed from browser history.');
+    }
+    if (await checkoutSuccessPage.locator('#confirm-receipt').isVisible()) {
+      throw new Error('A simulated checkout incorrectly displayed the confirmed receipt.');
+    }
+    console.log('Checkout created a demo order, handled payment-window cancellation, and displayed the non-paid test state.');
+
+    const confirmationCases = [
+      ['confirmed', 'Acquisition Confirmed', true],
+      ['payment_pending', 'Payment Pending', false],
+      ['failed', 'Payment Not Completed', false],
+      ['cancelled', 'Checkout Cancelled', false],
+      ['expired', 'Reservation Expired', false],
+      ['demo_simulated', 'Test Checkout', false],
+      ['unrecognized', 'Confirmation Unavailable', false]
+    ];
+    let confirmationResponse = { status: 200, body: { success: true, status: '' } };
+    await checkoutSuccessPage.route('**/api/checkout/order-status**', route => route.fulfill({
+      status: confirmationResponse.status,
+      contentType: 'application/json',
+      body: JSON.stringify(confirmationResponse.body)
+    }));
+    for (const [status, expectedTitle, receiptVisible] of confirmationCases) {
+      confirmationResponse = { status: 200, body: { success: true, status } };
+      await checkoutSuccessPage.goto(`http://localhost:3000/order-confirmation.html?orderId=ORD-BROWSER-${status}`, { waitUntil: 'domcontentloaded' });
+      await checkoutSuccessPage.getByRole('heading', { name: expectedTitle }).waitFor();
+      if ((await checkoutSuccessPage.locator('#confirm-receipt').isVisible()) !== receiptVisible) {
+        throw new Error(`Receipt visibility was incorrect for confirmation state ${status}.`);
+      }
+      if (receiptVisible) {
+        const labels = await checkoutSuccessPage.locator('#confirm-receipt').innerText();
+        if (!labels.includes('Valued Art Collector') || !labels.includes('Provided at checkout') || /Insured Delivery Destination/i.test(labels)) {
+          throw new Error('Confirmed receipt exposed customer data or included an unverified insurance claim.');
+        }
+      }
+    }
+    confirmationResponse = { status: 404, body: { success: false, error: 'Order status is unavailable.' } };
+    expectedUnavailableOrder404ConsoleError = false;
+    await checkoutSuccessPage.goto('http://localhost:3000/order-confirmation.html?orderId=ORD-BROWSER-MISSING', { waitUntil: 'networkidle' });
+    await checkoutSuccessPage.getByRole('heading', { name: 'Order Not Available' }).waitFor();
+    if (await checkoutSuccessPage.locator('#confirm-receipt').isVisible()) {
+      throw new Error('An inaccessible order incorrectly displayed the confirmed receipt.');
+    }
+    await checkoutSuccessPage.unroute('**/api/checkout/order-status**');
+    await checkoutSuccessPage.goto('http://localhost:3000/order-confirmation.html', { waitUntil: 'networkidle' });
+    await checkoutSuccessPage.getByRole('heading', { name: 'Order Not Available' }).waitFor();
+    if (await checkoutSuccessPage.locator('#confirm-receipt').isVisible()) {
+      throw new Error('A confirmation page without an order reference displayed a receipt.');
+    }
+
+    console.log('\n--- 7. Checking errors summary ---');
     console.log('Failed network requests:', failedRequests);
     console.log('Browser console errors:', consoleErrors);
 

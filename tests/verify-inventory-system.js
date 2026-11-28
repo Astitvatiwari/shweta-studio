@@ -15,6 +15,7 @@ const __dirname = path.dirname(__filename);
 // Configure isolated test environment before loading server/store modules
 const TEST_DATA_DIR = path.join(__dirname, 'test-data');
 process.env.NODE_ENV = 'test';
+process.env.API_RATE_LIMIT_PER_PROXY = '300';
 process.env.DATA_DIR = TEST_DATA_DIR;
 process.env.ALLOW_DEMO_CHECKOUT = 'true';
 process.env.ADMIN_API_KEY = 'test-studio-admin-secret-key-123';
@@ -35,20 +36,54 @@ const {
   resetTestStore,
   initializeInventory,
   updateOrderPaymentStatus,
+  createCartOrder,
   cancelCheckoutReservation,
   cleanExpiredReservations,
-  saveStoreTransaction
+  saveStoreTransaction,
+  updateRazorpayOrderId
 } = await import('../data/inventory-store.js');
 
 let serverInstance = null;
 let passedCount = 0;
-const totalCount = 30;
+const totalCount = 32;
 
 function reportTest(num, name, passed, details = '') {
   const symbol = passed ? '✅' : '❌';
   console.log(`${symbol} Test ${num}: ${name}`);
   if (details) console.log(`   └─ ${details}`);
   if (passed) passedCount++;
+}
+
+async function withMockedRazorpayPayments(responses, callback) {
+  const originalFetch = globalThis.fetch;
+  const originalKeyId = process.env.RAZORPAY_KEY_ID;
+  const originalKeySecret = process.env.RAZORPAY_KEY_SECRET;
+  process.env.RAZORPAY_KEY_ID = 'rzp_test_mock_only';
+  process.env.RAZORPAY_KEY_SECRET = 'test-only-api-secret';
+  globalThis.fetch = async (input, init = {}) => {
+    const requestUrl = new URL(typeof input === 'string' ? input : input.url);
+    if (requestUrl.hostname === 'api.razorpay.com' && requestUrl.pathname.startsWith('/v1/payments/')) {
+      assert.equal(init.method, 'GET');
+      assert.equal(init.headers.Authorization, `Basic ${Buffer.from('rzp_test_mock_only:test-only-api-secret').toString('base64')}`);
+      const paymentId = decodeURIComponent(requestUrl.pathname.slice('/v1/payments/'.length));
+      const response = responses.get(paymentId);
+      if (response?.throw) throw response.throw;
+      return new Response(JSON.stringify(response?.body || {}), { status: response?.status || 200 });
+    }
+    if (!['localhost', '127.0.0.1'].includes(requestUrl.hostname)) {
+      throw new Error('Unexpected external request blocked by the webhook test mock.');
+    }
+    return originalFetch(input, init);
+  };
+  try {
+    return await callback();
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalKeyId === undefined) delete process.env.RAZORPAY_KEY_ID;
+    else process.env.RAZORPAY_KEY_ID = originalKeyId;
+    if (originalKeySecret === undefined) delete process.env.RAZORPAY_KEY_SECRET;
+    else process.env.RAZORPAY_KEY_SECRET = originalKeySecret;
+  }
 }
 
 async function runTests() {
@@ -86,7 +121,7 @@ async function runTests() {
           inventoryCode: testCode,
           customer: {
             name: 'Original Buyer',
-            email: 'orig@test.com',
+            email: 'orig@example.test',
             phone: '+91 9876543210',
             country: 'India',
             address: '10 Art Lane, New Delhi'
@@ -107,7 +142,7 @@ async function runTests() {
           inventoryCode: testCode,
           customer: {
             name: 'Second Buyer',
-            email: 'second@test.com',
+            email: 'second@example.test',
             country: 'India',
             address: '20 Gallery Rd'
           },
@@ -134,7 +169,7 @@ async function runTests() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           inventoryCode: soldCode,
-          customer: { name: 'Client A', email: 'a@test.com', country: 'India' }
+          customer: { name: 'Client A', email: 'a@example.test', country: 'India' }
         })
       });
       const commSoldData = await commSoldRes.json();
@@ -147,7 +182,7 @@ async function runTests() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           inventoryCode: availCode,
-          customer: { name: 'Client B', email: 'b@test.com', country: 'India' }
+          customer: { name: 'Client B', email: 'b@example.test', country: 'India' }
         })
       });
       const commAvailData = await commAvailRes.json();
@@ -173,7 +208,7 @@ async function runTests() {
         body: JSON.stringify({
           inventoryCode: testCode,
           price: '$1.00', // Malicious forged price
-          customer: { name: 'Tampering Attacker', email: 'attacker@test.com', country: 'USA' }
+          customer: { name: 'Tampering Attacker', email: 'attacker@example.test', country: 'USA' }
         })
       });
       const forgedData = await forgedRes.json();
@@ -197,7 +232,7 @@ async function runTests() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           inventoryCode: testCode,
-          customer: { name: 'Unverified Buyer', email: 'buyer@test.com', address: '123 Fake St' },
+          customer: { name: 'Unverified Buyer', email: 'buyer@example.test', address: '123 Fake St' },
           paymentVerification: { status: 'pending' }
         })
       });
@@ -220,7 +255,7 @@ async function runTests() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           inventoryCode: testCode,
-          customer: { name: 'Declined Buyer', email: 'fail@test.com', address: 'Declined Way' },
+          customer: { name: 'Declined Buyer', email: 'fail@example.test', address: 'Declined Way' },
           paymentVerification: { status: 'failed', method: 'declined_card' }
         })
       });
@@ -247,7 +282,7 @@ async function runTests() {
         body: JSON.stringify({
           inventoryCode: testCode,
           clientRequestId: requestId,
-          customer: { name: 'Idempotent Buyer', email: 'idem@test.com', address: '1 Idempotent Lane' },
+          customer: { name: 'Idempotent Buyer', email: 'idem@example.test', address: '1 Idempotent Lane' },
           paymentVerification: { status: 'verified' }
         })
       });
@@ -261,7 +296,7 @@ async function runTests() {
         body: JSON.stringify({
           inventoryCode: testCode,
           clientRequestId: requestId,
-          customer: { name: 'Idempotent Buyer', email: 'idem@test.com', address: '1 Idempotent Lane' },
+          customer: { name: 'Idempotent Buyer', email: 'idem@example.test', address: '1 Idempotent Lane' },
           paymentVerification: { status: 'verified' }
         })
       });
@@ -305,7 +340,7 @@ async function runTests() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           inventoryCode: 'NON-EXISTENT-SKU-999',
-          customer: { name: 'Test', email: 'test@test.com', address: 'Address' },
+          customer: { name: 'Test', email: 'test@example.test', address: 'Address' },
           paymentVerification: { status: 'verified' }
         })
       });
@@ -331,7 +366,7 @@ async function runTests() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           inventoryCode: 'SS-PT-001',
-          customer: { name: 'Big', email: 'big@test.com', address: bigAddress },
+          customer: { name: 'Big', email: 'big@example.test', address: bigAddress },
           paymentVerification: { status: 'verified' }
         })
       });
@@ -356,7 +391,7 @@ async function runTests() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             inventoryCode: testCode,
-            customer: { name, email: `${name.replace(/\s+/g, '').toLowerCase()}@test.com`, address: 'Simultaneous St' },
+            customer: { name, email: `${name.replace(/\s+/g, '').toLowerCase()}@example.test`, address: 'Simultaneous St' },
             paymentVerification: { status: 'verified' }
           })
         }).then(async r => ({ status: r.status, data: await r.json() }))
@@ -387,7 +422,7 @@ async function runTests() {
         body: JSON.stringify({
           inventoryCode: testCode,
           clientRequestId: commRequestId,
-          customer: { name: 'Dup Commission', email: 'dup@test.com' }
+          customer: { name: 'Dup Commission', email: 'dup@example.test' }
         })
       });
       const data1 = await res1.json();
@@ -399,7 +434,7 @@ async function runTests() {
         body: JSON.stringify({
           inventoryCode: testCode,
           clientRequestId: commRequestId,
-          customer: { name: 'Dup Commission', email: 'dup@test.com' }
+          customer: { name: 'Dup Commission', email: 'dup@example.test' }
         })
       });
       const data2 = await res2.json();
@@ -494,7 +529,7 @@ async function runTests() {
           requestedDimensions: '48 × 36 inches',
           desiredModifications: 'Monumental scale custom finish',
           isQuotationRequired: true,
-          customer: { name: 'Quote Patron', email: 'patron@test.com', country: 'Germany' }
+          customer: { name: 'Quote Patron', email: 'patron@example.test', country: 'Germany' }
         })
       });
       const commData = await commRes.json();
@@ -558,7 +593,7 @@ async function runTests() {
         body: JSON.stringify({
           customer: {
             name: 'Multi Item Collector',
-            email: 'multi@collector.com',
+            email: 'multi@example.test',
             phone: '+91 9999988888',
             country: 'India',
             address: '42 Gallery Road, Mumbai'
@@ -574,6 +609,7 @@ async function runTests() {
       assert.strictEqual(orderRes.status, 201);
       assert.strictEqual(orderData.success, true);
       assert.strictEqual(orderData.order.items.length, 2);
+      assert.equal(orderData.order.customer, undefined, 'public checkout responses must not expose stored customer details');
 
       // Verify painting is safely Reserved with checkout hold, NOT Sold yet
       const paintingInv = getArtworkInventory(testPainting);
@@ -582,10 +618,15 @@ async function runTests() {
       assert.strictEqual(paintingInv.originalQuantity, 0);
 
       // Complete verified payment to confirm sale
-      const fakeRzpOrderId = `rzp_test_ord_${Date.now()}`;
+      const fakeRzpOrderId = `order_${Date.now()}`;
       const fakeRzpPaymentId = `pay_test_${Date.now()}`;
-      const sig = crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET).update(`${fakeRzpOrderId}|${fakeRzpPaymentId}`).digest('hex');
-      const verifyRes = await fetch(`${BASE_URL}/api/checkout/verify-payment`, {
+      await updateRazorpayOrderId(orderData.order.orderId, fakeRzpOrderId);
+      const sig = crypto.createHmac('sha256', 'test-only-api-secret').update(`${fakeRzpOrderId}|${fakeRzpPaymentId}`).digest('hex');
+      const paymentResponses = new Map([[fakeRzpPaymentId, { body: {
+        id: fakeRzpPaymentId, order_id: fakeRzpOrderId, amount: orderData.amount,
+        currency: orderData.currency, status: 'captured', notes: { orderId: orderData.order.orderId }
+      } }]]);
+      const verifyRes = await withMockedRazorpayPayments(paymentResponses, () => fetch(`${BASE_URL}/api/checkout/verify-payment`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -594,8 +635,10 @@ async function runTests() {
           razorpayPaymentId: fakeRzpPaymentId,
           razorpaySignature: sig
         })
-      });
+      }));
       assert.strictEqual(verifyRes.status, 200);
+      const verifyData = await verifyRes.json();
+      assert.equal(verifyData.order.customer, undefined, 'public payment responses must not expose customer details');
       const postPayInv = getArtworkInventory(testPainting);
       assert.strictEqual(postPayInv.status, 'Sold');
       assert.strictEqual(postPayInv.originalQuantity, 0);
@@ -619,7 +662,7 @@ async function runTests() {
           body: JSON.stringify({
             customer: {
               name: `Concurrent Patron ${i}`,
-              email: `patron${i}@test.com`,
+              email: `patron${i}@example.test`,
               phone: '+91 9111122222',
               country: 'India',
               address: `Street ${i}, Bengaluru`
@@ -658,7 +701,7 @@ async function runTests() {
         body: JSON.stringify({
           customer: {
             name: 'Inquiry Bypass Attempt',
-            email: 'bypass@test.com',
+            email: 'bypass@example.test',
             phone: '+91 9123456789',
             country: 'India',
             address: '1 Bypass Way'
@@ -688,7 +731,7 @@ async function runTests() {
         body: JSON.stringify({
           customer: {
             name: 'Signature Patron',
-            email: 'sig@test.com',
+            email: 'sig@example.test',
             phone: '+91 9333344444',
             country: 'India',
             address: '10 Verification Road, Pune'
@@ -705,8 +748,9 @@ async function runTests() {
 
       const fakeRzpOrderId = `order_${Date.now()}`;
       const fakeRzpPaymentId = `pay_${Date.now()}`;
+      await updateRazorpayOrderId(orderId, fakeRzpOrderId);
       const validSignature = crypto
-        .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+        .createHmac('sha256', 'test-only-api-secret')
         .update(`${fakeRzpOrderId}|${fakeRzpPaymentId}`)
         .digest('hex');
 
@@ -724,7 +768,11 @@ async function runTests() {
       assert.strictEqual(forgedRes.status, 400);
 
       // 2. Authentic signature must pass
-      const validRes = await fetch(`${BASE_URL}/api/checkout/verify-payment`, {
+      const paymentResponses = new Map([[fakeRzpPaymentId, { body: {
+        id: fakeRzpPaymentId, order_id: fakeRzpOrderId, amount: createData.amount,
+        currency: createData.currency, status: 'captured', notes: { orderId }
+      } }]]);
+      const validRes = await withMockedRazorpayPayments(paymentResponses, () => fetch(`${BASE_URL}/api/checkout/verify-payment`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -733,7 +781,7 @@ async function runTests() {
           razorpayPaymentId: fakeRzpPaymentId,
           razorpaySignature: validSignature
         })
-      });
+      }));
       const validData = await validRes.json();
       assert.strictEqual(validRes.status, 200);
       assert.strictEqual(validData.success, true);
@@ -748,61 +796,58 @@ async function runTests() {
     // Test 20: Webhook Idempotency & Signature Authentication
     // ----------------------------------------------------
     {
-      const webhookPayload = JSON.stringify({
-        event: 'payment.captured',
-        payload: {
-          payment: {
-            entity: {
-              id: 'pay_webhook_test_001',
-              order_id: 'order_test_webhook_001',
-              amount: 1500000,
-              currency: 'INR',
-              status: 'captured'
-            }
-          }
-        }
+      const candidate = Object.values(getInventory()).find(item => item.status === 'Available' && item.originalQuantity > 0 && item.price);
+      assert.ok(candidate, 'a test artwork must be available');
+      const created = await createCartOrder({
+        customer: { name: 'Webhook Test', email: 'webhook@example.test', country: 'India' },
+        items: [{ inventoryCode: candidate.inventoryCode, purchaseType: 'original' }],
+        clientRequestId: `WEBHOOK-TEST-${Date.now()}`
       });
+      assert.equal(created.success, true);
+      const orderId = created.order.orderId;
+      const gatewayOrderId = 'order_webhooktest001';
+      const orders = getOrders();
+      orders.find(order => order.orderId === orderId).razorpayOrderId = gatewayOrderId;
+      saveStoreTransaction({ orders });
+      const amount = Math.round(created.order.subtotalNumeric * 100);
+      const paymentId = 'pay_webhook_test_001';
+      const responseMap = new Map([[paymentId, { body: {
+        id: paymentId, order_id: gatewayOrderId, amount, currency: 'INR', status: 'captured'
+      } }]]);
 
-      const validSignature = crypto
-        .createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET)
-        .update(webhookPayload)
-        .digest('hex');
-
-      // 1. Forged signature rejected
-      const forgedRes = await fetch(`${BASE_URL}/api/payment/webhook`, {
-        method: 'POST',
-        headers: {
+      await withMockedRazorpayPayments(responseMap, async () => {
+        const webhookPayload = JSON.stringify({
+          event: 'payment.captured',
+          payload: { payment: { entity: {
+            id: paymentId, order_id: gatewayOrderId, notes: { orderId },
+            amount, currency: 'INR', status: 'captured'
+          } } }
+        });
+        const validSignature = crypto.createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET)
+          .update(webhookPayload).digest('hex');
+        const headers = {
           'Content-Type': 'application/json',
-          'X-Razorpay-Signature': 'invalid_signature_hex'
-        },
-        body: webhookPayload
-      });
-      assert.strictEqual(forgedRes.status, 400);
+          'X-Razorpay-Signature': validSignature,
+          'X-Razorpay-Event-Id': 'evt_webhook_test_001'
+        };
 
-      // 2. Valid signature accepted
-      const validRes = await fetch(`${BASE_URL}/api/payment/webhook`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Razorpay-Signature': validSignature
-        },
-        body: webhookPayload
-      });
-      assert.strictEqual(validRes.status, 200);
+        const forgedRes = await fetch(`${BASE_URL}/api/payment/webhook`, {
+          method: 'POST', headers: { ...headers, 'X-Razorpay-Signature': 'invalid_signature_hex' }, body: webhookPayload
+        });
+        assert.strictEqual(forgedRes.status, 400);
 
-      // 3. Duplicate event handled idempotently
-      const dupRes = await fetch(`${BASE_URL}/api/payment/webhook`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Razorpay-Signature': validSignature
-        },
-        body: webhookPayload
+        const validRes = await fetch(`${BASE_URL}/api/payment/webhook`, { method: 'POST', headers, body: webhookPayload });
+        const validData = await validRes.json();
+        assert.strictEqual(validRes.status, 200);
+        assert.strictEqual(validData.order.paymentStatus, 'confirmed');
+
+        const dupRes = await fetch(`${BASE_URL}/api/payment/webhook`, { method: 'POST', headers, body: webhookPayload });
+        assert.strictEqual(dupRes.status, 200);
       });
-      assert.strictEqual(dupRes.status, 200);
+      assert.equal(getArtworkInventory(candidate.inventoryCode).status, 'Sold');
 
       reportTest(20, 'Webhook Idempotency & Signature Authentication', true,
-        `Forged webhook signatures rejected; valid events accepted idempotently without duplicate side-effects`);
+        `Forged signatures rejected; provider-confirmed capture and duplicate delivery verified with a mocked Razorpay API`);
       assert.ok(true);
     }
 
@@ -857,6 +902,20 @@ async function runTests() {
       assert.strictEqual(badQtyData.success, false);
       assert.ok(badQtyData.error.includes('Invalid quantity'));
 
+      const maliciousCodeRes = await fetch(`${BASE_URL}/api/checkout/quote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ country: 'India', items: [{ inventoryCode: '<img src=x onerror=alert(1)>', purchaseType: 'original' }] })
+      });
+      assert.strictEqual(maliciousCodeRes.status, 400, 'HTML payloads in artwork identifiers are rejected');
+
+      const malformedQtyRes = await fetch(`${BASE_URL}/api/checkout/quote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ country: 'India', items: [{ inventoryCode: 'SS-JW-001', purchaseType: 'stocked', quantity: '2x' }] })
+      });
+      assert.strictEqual(malformedQtyRes.status, 400, 'numeric prefixes and partial quantities are rejected');
+
       reportTest(22, 'Cart Quotation Rejects Unknown Items & Invalid Quantities (HTTP 400)', true,
         `Unknown SKU and invalid quantity rejected with HTTP 400 instead of being silently skipped`);
       assert.ok(true);
@@ -873,7 +932,7 @@ async function runTests() {
         body: JSON.stringify({
           customer: {
             name: 'Cancelled Patron',
-            email: 'cancel@test.com',
+            email: 'cancel@example.test',
             phone: '+91 9555566666',
             country: 'India',
             address: '5 Hold Lane'
@@ -951,7 +1010,7 @@ async function runTests() {
         body: JSON.stringify({
           customer: {
             name: 'Mismatch Patron',
-            email: 'mismatch@test.com',
+            email: 'mismatch@example.test',
             phone: '+91 9777788888',
             country: 'India',
             address: '8 Currency Blvd'
@@ -965,9 +1024,16 @@ async function runTests() {
       const orderData = await orderRes.json();
       assert.strictEqual(orderRes.status, 201);
       const targetOrderId = orderData.order.orderId;
+      const gatewayOrderId = 'order_mismatchtest001';
+      const storedOrders = getOrders();
+      storedOrders.find(order => order.orderId === targetOrderId).razorpayOrderId = gatewayOrderId;
+      saveStoreTransaction({ orders: storedOrders });
       const numTotal = parseFloat(String(orderData.order.total).replace(/[^0-9.]/g, '')) || 0;
       const expectedPaise = Math.round(numTotal * 100);
 
+      await withMockedRazorpayPayments(new Map([['pay_exact_match_001', { body: {
+        id: 'pay_exact_match_001', order_id: gatewayOrderId, amount: expectedPaise, currency: 'INR', status: 'captured'
+      } }]]), async () => {
       // 1. Currency mismatch (USD sent for INR order)
       const currencyMismatchPayload = JSON.stringify({
         event: 'payment.captured',
@@ -975,6 +1041,7 @@ async function runTests() {
           payment: {
             entity: {
               id: 'pay_mismatch_curr_001',
+              order_id: gatewayOrderId,
               notes: { orderId: targetOrderId },
               amount: expectedPaise,
               currency: 'USD',
@@ -1000,6 +1067,7 @@ async function runTests() {
           payment: {
             entity: {
               id: 'pay_mismatch_amt_001',
+              order_id: gatewayOrderId,
               notes: { orderId: targetOrderId },
               amount: 100, // 1 INR instead of total
               currency: 'INR',
@@ -1025,6 +1093,7 @@ async function runTests() {
           payment: {
             entity: {
               id: 'pay_exact_match_001',
+              order_id: gatewayOrderId,
               notes: { orderId: targetOrderId },
               amount: expectedPaise,
               currency: 'INR',
@@ -1042,9 +1111,10 @@ async function runTests() {
       const data3 = await res3.json();
       assert.strictEqual(res3.status, 200);
       assert.strictEqual(data3.order.paymentStatus, 'confirmed');
+      });
 
       reportTest(25, 'Webhook Currency and Amount Mismatch Protection', true,
-        `Currency mismatch and amount mismatch rejected with HTTP 400; matching webhook confirms order`);
+        `Payload mismatches rejected; matching event confirmed only after a mocked provider capture response`);
       assert.ok(true);
     }
 
@@ -1288,6 +1358,89 @@ async function runTests() {
 
       reportTest(30, 'Temporary Checkout Hold vs Manual Reservation & Expiry Protection', true,
         'Checkout hold prevents second buyer; expired hold releases to Available; manual reservation preserved');
+    }
+
+    // Test 31: Render liveness endpoint
+    {
+      const healthRes = await fetch(`${BASE_URL}/healthz`);
+      const health = await healthRes.json();
+      assert.strictEqual(healthRes.status, 200);
+      assert.deepStrictEqual(health, { success: true, status: 'ok' });
+      reportTest(31, 'Render health endpoint', true, 'GET /healthz returns a successful liveness response');
+    }
+
+    // Test 32: Public confirmation status is backend-verified and contains no PII
+    {
+      resetTestStore();
+      const createPendingOrder = async (inventoryCode, suffix) => {
+        const created = await createCartOrder({
+          customer: { name: 'Private Test Customer', email: 'private@example.test', phone: '+91 90000 00000', address: 'Private Test Address', country: 'India' },
+          items: [{ inventoryCode, purchaseType: 'original', quantity: 1 }],
+          clientRequestId: `REQ-CONFIRM-${suffix}-${Date.now()}`
+        });
+        assert.equal(created.success, true);
+        return created.order.orderId;
+      };
+      const createDemoOrder = async inventoryCode => {
+        const response = await fetch(`${BASE_URL}/api/checkout/create-order`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            customer: { name: 'Private Test Customer', email: 'private@example.test', phone: '+91 90000 00000', address: 'Private Test Address', country: 'India' },
+            items: [{ inventoryCode, purchaseType: 'original', quantity: 1 }],
+            clientRequestId: `REQ-DEMO-${Date.now()}`
+          })
+        });
+        assert.equal(response.status, 201);
+        const result = await response.json();
+        assert.equal(result.demoMode, true);
+        assert.equal(result.order.paymentStatus, 'demo_simulated');
+        return result.order.orderId;
+      };
+      const statusFor = async orderId => fetch(`${BASE_URL}/api/checkout/order-status?orderId=${encodeURIComponent(orderId)}`);
+
+      const pendingId = await createPendingOrder('SS-PT-009', 'PENDING');
+      let statusResponse = await statusFor(pendingId);
+      let statusBody = await statusResponse.json();
+      assert.equal(statusResponse.status, 200);
+      assert.deepEqual(statusBody, { success: true, status: 'payment_pending' });
+      assert.doesNotMatch(JSON.stringify(statusBody), /private@example|Private Test|Address|razorpay/i);
+
+      await updateOrderPaymentStatus(pendingId, { paymentStatus: 'failed' });
+      statusResponse = await statusFor(pendingId);
+      assert.deepEqual(await statusResponse.json(), { success: true, status: 'failed' });
+      await updateOrderPaymentStatus(pendingId, { paymentStatus: 'cancelled' });
+      statusResponse = await statusFor(pendingId);
+      assert.deepEqual(await statusResponse.json(), { success: true, status: 'cancelled' });
+
+      const expiredId = await createPendingOrder('SS-PT-008', 'EXPIRED');
+      await updateOrderPaymentStatus(expiredId, { paymentStatus: 'expired' });
+      statusResponse = await statusFor(expiredId);
+      assert.deepEqual(await statusResponse.json(), { success: true, status: 'expired' });
+
+      const confirmedId = await createPendingOrder('SS-PT-006', 'CONFIRMED');
+      await updateOrderPaymentStatus(confirmedId, { paymentStatus: 'confirmed', razorpayPaymentId: 'pay_synthetic_test' });
+      statusResponse = await statusFor(confirmedId);
+      assert.deepEqual(await statusResponse.json(), { success: true, status: 'confirmed' });
+
+      statusResponse = await statusFor('ORD-unknown-00000000');
+      assert.equal(statusResponse.status, 404);
+      statusBody = await statusResponse.json();
+      assert.deepEqual(statusBody, { success: false, error: 'Order status is unavailable.' });
+      assert.doesNotMatch(JSON.stringify(statusBody), /unknown-00000000|customer|email|payment id/i);
+
+      statusResponse = await statusFor('../orders');
+      assert.equal(statusResponse.status, 400);
+
+      const demoId = await createDemoOrder('SS-PT-014');
+      statusResponse = await statusFor(demoId);
+      assert.deepEqual(await statusResponse.json(), { success: true, status: 'demo_simulated' });
+      const demoInventory = getInventory()['SS-PT-014'];
+      assert.equal(demoInventory.status, 'Reserved', 'demo checkout holds inventory until expiry but never sells it');
+      assert.equal(demoInventory.originalQuantity, 0);
+
+      reportTest(32, 'Backend-verified order confirmation states', true,
+        'Confirmed, pending, failed, cancelled, expired, demo, missing, and invalid references return status-only responses; demo never marks artwork sold');
     }
 
   } finally {
