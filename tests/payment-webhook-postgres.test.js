@@ -418,8 +418,9 @@ try {
   const wrongPayloadOrderResult = await sendWebhook(
     eventFor(wrongPayloadOrder, wrongPayloadPayment, { order_id: 'order_wrongphase6' }), 'evt-phase6-payload-order'
   );
-  assert.equal(wrongPayloadOrderResult.response.status, 400);
-  assert.equal(providerCalls, beforeWrongPayload, 'locally mismatched gateway order is rejected before provider lookup');
+  assert.equal(wrongPayloadOrderResult.response.status, 200);
+  assert.deepEqual(wrongPayloadOrderResult.body, { success: true, received: true, ignored: true });
+  assert.equal(providerCalls, beforeWrongPayload, 'unowned gateway order is ignored before provider lookup');
   await assertUnconfirmed(appPool, store, wrongPayloadOrder);
 
   const wrongProviderOrder = await nextOrder('provider-order-mismatch');

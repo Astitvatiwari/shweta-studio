@@ -868,16 +868,23 @@ async function handleRequest(req, res) {
       } catch {
         return sendJson(res, 400, { success: false, error: 'Invalid JSON payload in webhook.' });
       }
+      if (typeof body?.event !== 'string' || !body.event) {
+        return sendJson(res, 400, { success: false, error: 'Invalid webhook event type.' });
+      }
 
       const eventId = req.headers['x-razorpay-event-id'] || null;
       if (eventId !== null && (typeof eventId !== 'string' || !/^[A-Za-z0-9._:-]{1,200}$/.test(eventId))) {
         return sendJson(res, 400, { success: false, error: 'Invalid webhook event identifier.' });
       }
 
-      if (body.event === 'payment.captured' && body.payload?.payment?.entity) {
-        const p = body.payload.payment.entity;
-        if (typeof p.id !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(p.id)) {
+      if (body.event === 'payment.captured' || body.event === 'payment.failed') {
+        const p = body.payload?.payment?.entity;
+        if (typeof p?.id !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(p.id)) {
           return sendJson(res, 400, { success: false, error: 'Invalid payment identifier in webhook.' });
+        }
+        // A signed account event can describe a standalone payment with no order.
+        if (p.order_id === null) {
+          return sendJson(res, 200, { success: true, received: true, ignored: true });
         }
         if (typeof p.order_id !== 'string' || !/^order_[A-Za-z0-9]{1,100}$/.test(p.order_id)) {
           return sendJson(res, 400, { success: false, error: 'Invalid gateway order identifier in webhook.' });
@@ -885,17 +892,39 @@ async function handleRequest(req, res) {
         if (typeof p.status !== 'string' || !p.status) {
           return sendJson(res, 400, { success: false, error: 'Missing payment status in webhook.' });
         }
+
+        // The provider order ID stored on checkout is the ownership boundary.
+        // A local order ID in payment notes alone never authorizes a write.
+        const orders = await getOrders();
+        const order = orders.find(o => o.razorpayOrderId === p.order_id);
+        if (!order) {
+          const pendingLink = p.notes?.orderId && orders.some(o =>
+            o.orderId === p.notes.orderId && !o.razorpayOrderId &&
+            (o.paymentStatus === 'payment_pending' || o.paymentStatus === 'pending'));
+          if (pendingLink) {
+            return sendJson(res, 503, { success: false, error: 'The gateway order link is not ready. Webhook delivery should be retried.' });
+          }
+          return sendJson(res, 200, { success: true, received: true, ignored: true });
+        }
+        if (p.notes?.orderId && p.notes.orderId !== order.orderId) {
+          return sendJson(res, 400, { success: false, error: 'Payment gateway order does not match the studio order.' });
+        }
+
+        if (body.event === 'payment.failed') {
+          if (p.status !== 'failed') {
+            return sendJson(res, 400, { success: false, error: 'Payment status does not match the failure event.' });
+          }
+          const result = await recordPaymentFailure({
+            updateOrderPaymentStatus,
+            orderId: order.orderId,
+            razorpayPaymentId: p.id,
+            eventId
+          });
+          return sendJson(res, result.statusCode, result.body);
+        }
+
         if (p.status !== 'captured') {
           return sendJson(res, 503, { success: false, error: 'Payment capture is not yet verified. Webhook delivery should be retried.' });
-        }
-        const orders = await getOrders();
-        const order = orders.find(o => o.orderId === p.notes?.orderId || (o.razorpayOrderId && o.razorpayOrderId === p.order_id));
-        if (!order) {
-          return sendJson(res, 503, { success: false, error: 'Payment order could not be matched. Webhook delivery should be retried.' });
-        }
-        if (!order.razorpayOrderId || order.razorpayOrderId !== p.order_id ||
-            (p.notes?.orderId && p.notes.orderId !== order.orderId)) {
-          return sendJson(res, 400, { success: false, error: 'Payment gateway order does not match the studio order.' });
         }
 
         const orderCurrency = (order.currency || 'INR').toUpperCase();
@@ -957,6 +986,9 @@ async function handleRequest(req, res) {
         });
 
         if (!updateRes.success) {
+          if (updateRes.statusCode === 404 || !updateRes.statusCode || updateRes.statusCode >= 500) {
+            return sendJson(res, 503, { success: false, error: 'Payment capture could not be recorded. Webhook delivery should be retried.' });
+          }
           // A real capture can arrive after the checkout hold expires. Acknowledge
           // the authenticated event to stop retries, but leave the order for review.
           console.warn(`[PAYMENT] Captured payment requires reconciliation for order ${order.orderId}.`);
@@ -969,32 +1001,6 @@ async function handleRequest(req, res) {
         }
 
         return sendJson(res, 200, { success: true, order: publicOrder(updateRes.order), message: 'Payment captured and verified.' });
-      }
-
-      if (body.event === 'payment.failed' && body.payload?.payment?.entity) {
-        const p = body.payload.payment.entity;
-        if (typeof p.id !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(p.id)) {
-          return sendJson(res, 400, { success: false, error: 'Invalid payment identifier in webhook.' });
-        }
-        const orders = await getOrders();
-        const order = orders.find(o => o.orderId === p.notes?.orderId || (o.razorpayOrderId && o.razorpayOrderId === p.order_id));
-        if (order) {
-          const result = await recordPaymentFailure({
-            updateOrderPaymentStatus,
-            orderId: order.orderId,
-            razorpayPaymentId: p.id,
-            eventId
-          });
-          return sendJson(res, result.statusCode, result.body);
-        }
-        return sendJson(res, 503, {
-          success: false,
-          error: 'Payment order could not be matched. Webhook delivery should be retried.'
-        });
-      }
-
-      if (body.event === 'payment.captured') {
-        return sendJson(res, 400, { success: false, error: 'Captured payment details are missing or invalid.' });
       }
 
       return sendJson(res, 200, { success: true, received: true });
