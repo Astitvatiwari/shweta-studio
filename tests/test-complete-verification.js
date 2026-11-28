@@ -363,7 +363,7 @@ async function testComplete() {
     }));
     for (const [status, expectedTitle, receiptVisible] of confirmationCases) {
       confirmationResponse = { status: 200, body: { success: true, status } };
-      await checkoutSuccessPage.goto(`http://localhost:3000/order-confirmation.html?orderId=ORD-BROWSER-${status}`, { waitUntil: 'networkidle' });
+      await checkoutSuccessPage.goto(`http://localhost:3000/order-confirmation.html?orderId=ORD-BROWSER-${status}`, { waitUntil: 'domcontentloaded' });
       await checkoutSuccessPage.getByRole('heading', { name: expectedTitle }).waitFor();
       if ((await checkoutSuccessPage.locator('#confirm-receipt').isVisible()) !== receiptVisible) {
         throw new Error(`Receipt visibility was incorrect for confirmation state ${status}.`);
