@@ -183,8 +183,10 @@ try {
 process.env.DATABASE_URL = 'postgres://local-fixture-test:unused@127.0.0.1:1/local_fixture_test';
 const { createPostgresStore } = await import('../data/inventory-postgres-store.js');
 const db = new PGlite();
-const migration = await fs.readFile(new URL('../db/migrations/001_initial_schema.sql', import.meta.url), 'utf8');
-await db.exec(migration);
+for (const file of ['001_initial_schema.sql', '002_refund_required_payment_status.sql']) {
+  const migration = await fs.readFile(new URL(`../db/migrations/${file}`, import.meta.url), 'utf8');
+  await db.exec(migration);
+}
 const store = createPostgresStore({
   query: db.query.bind(db),
   transaction: work => db.transaction(tx => work(tx)),

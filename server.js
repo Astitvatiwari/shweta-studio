@@ -11,7 +11,8 @@ import {
 } from './data/staging-test-fixture.js';
 import { safeAdminKeyMatch, safeClientError, verifyNetlifyProxySignature } from './security/request-security.js';
 import { recordPaymentFailure } from './payments/payment-failure-webhook.js';
-import { createRazorpayGatewayOrder, getRazorpayFailureLogFields, resolveRazorpayOrderFailure, verifyRazorpayCapturedPayment } from './payments/razorpay-gateway.js';
+import { assertProductionCheckoutConfiguration, createRazorpayGatewayOrder, getRazorpayFailureLogFields, resolveRazorpayOrderFailure, verifyRazorpayCapturedPayment } from './payments/razorpay-gateway.js';
+import { publicOrder, publicOrderStatus } from './api/public-order.js';
 import {
   getSanitizedInventory,
   getSanitizedArtworkInventory,
@@ -176,13 +177,6 @@ function handleRequestError(res, error) {
   const code = typeof error?.code === 'string' ? error.code : 'internal';
   console.error(`[API] Request failed (${code}).`);
   return sendJson(res, 500, { success: false, error: 'Unable to process the request right now. Please try again.' });
-}
-
-function publicOrder(order, { keepCustomerName = false } = {}) {
-  if (!order || typeof order !== 'object') return order;
-  const { customer, ...safe } = order;
-  if (keepCustomerName && customer?.name) safe.customer = { name: customer.name };
-  return safe;
 }
 
 /**
@@ -464,7 +458,7 @@ async function handleRequest(req, res) {
         clientRequestId
       });
 
-      return sendJson(res, result.statusCode, { ...result, order: publicOrder(result.order, { keepCustomerName: true }) });
+      return sendJson(res, result.statusCode, { ...result, order: publicOrder(result.order) });
     } catch (err) {
       return handleRequestError(res, err);
     }
@@ -823,6 +817,16 @@ async function handleRequest(req, res) {
         return sendJson(res, updateRes.statusCode || 400, { success: false, error: updateRes.error });
       }
 
+      if (updateRes.order.paymentStatus === 'refund_required') {
+        return sendJson(res, 200, {
+          success: true,
+          paymentCaptured: true,
+          refundRequired: true,
+          order: publicOrder(updateRes.order),
+          message: 'Payment capture was recorded and requires studio reconciliation.'
+        });
+      }
+
       return sendJson(res, 200, {
         success: true,
         order: publicOrder(updateRes.order),
@@ -947,7 +951,8 @@ async function handleRequest(req, res) {
         // A previously verified capture remains idempotently acknowledged even
         // if Razorpay's current payment state has since advanced (for example,
         // to refunded) or the verification API is temporarily unavailable.
-        if (order.paymentStatus === 'confirmed' && order.razorpayPaymentId === p.id) {
+        if (['confirmed', 'refund_required'].includes(order.paymentStatus) &&
+            Array.isArray(order.capturedPaymentIds) && order.capturedPaymentIds.includes(p.id)) {
           const duplicateResult = await updateOrderPaymentStatus(order.orderId, {
             paymentStatus: 'confirmed',
             razorpayPaymentId: p.id,
@@ -957,7 +962,12 @@ async function handleRequest(req, res) {
           if (!duplicateResult.success) {
             return sendJson(res, duplicateResult.statusCode || 409, { success: false, error: duplicateResult.error });
           }
-          return sendJson(res, 200, { success: true, received: true, duplicate: true });
+          return sendJson(res, 200, {
+            success: true,
+            received: true,
+            duplicate: true,
+            refundRequired: duplicateResult.requiresRefund === true
+          });
         }
 
         let providerVerification;
@@ -1000,6 +1010,16 @@ async function handleRequest(req, res) {
           });
         }
 
+        if (updateRes.order.paymentStatus === 'refund_required') {
+          console.warn(`[PAYMENT] Captured payment requires reconciliation for order ${order.orderId}.`);
+          return sendJson(res, 200, {
+            success: true,
+            received: true,
+            refundRequired: true,
+            status: 'refund_required'
+          });
+        }
+
         return sendJson(res, 200, { success: true, order: publicOrder(updateRes.order), message: 'Payment captured and verified.' });
       }
 
@@ -1037,11 +1057,11 @@ async function handleRequest(req, res) {
       return sendJson(res, 404, { success: false, error: 'Order status is unavailable.' });
     }
 
-    const supportedStatuses = new Set(['payment_pending', 'pending', 'confirmed', 'failed', 'cancelled', 'expired', 'demo_simulated']);
+    const supportedStatuses = new Set(['payment_pending', 'pending', 'confirmed', 'failed', 'cancelled', 'expired', 'demo_simulated', 'refund_required']);
     if (!supportedStatuses.has(order.paymentStatus)) {
       return sendJson(res, 503, { success: false, error: 'Order status is temporarily unavailable.' });
     }
-    return sendJson(res, 200, { success: true, status: order.paymentStatus });
+    return sendJson(res, 200, publicOrderStatus(order));
   }
 
   // 9. GET /api/orders (Administrative only: protected against public customer data leakage)
@@ -1094,6 +1114,7 @@ const server = http.createServer((req, res) => {
 });
 
 export function startServer(port = PORT) {
+  assertProductionCheckoutConfiguration();
   return verifyDatabaseIdentity().then(() => new Promise((resolve, reject) => {
     server.listen(port, () => {
       resolve(server);

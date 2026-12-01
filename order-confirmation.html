@@ -175,7 +175,11 @@
         failed: ['Payment Not Completed', 'The payment was not completed. No acquisition has been confirmed.'],
         cancelled: ['Checkout Cancelled', 'Checkout was cancelled. No acquisition has been confirmed.'],
         expired: ['Reservation Expired', 'The artwork reservation expired before payment was confirmed.'],
-        demo_simulated: ['Test Checkout', 'This was a test or demo checkout. No real payment or acquisition was confirmed.']
+        demo_simulated: ['Test Checkout', 'This was a test or demo checkout. No real payment or acquisition was confirmed.'],
+      };
+      const refundStates = {
+        reservation_unavailable: ['Payment Requires Studio Review', 'Razorpay confirmed payment after the artwork reservation expired or became unavailable. The studio is reviewing the payment; a refund has not been confirmed. Do not submit another payment. Contact the studio for next steps.'],
+        additional_capture: ['Additional Payment Requires Studio Review', 'Razorpay confirmed an additional payment for an order already recorded as confirmed. The studio is reviewing the additional payment; a refund has not been confirmed. Do not submit another payment. Contact the studio for next steps.']
       };
 
       if (!orderId) {
@@ -198,7 +202,9 @@
         const result = await response.json();
         if (!result.success || typeof result.status !== 'string') throw new Error('invalid_status_response');
 
-        const state = states[result.status];
+        const state = result.status === 'refund_required'
+          ? refundStates[result.refundScenario]
+          : states[result.status];
         if (!state) {
           title.textContent = 'Confirmation Unavailable';
           description.textContent = 'The studio could not verify this order status. Please contact the studio for assistance.';

@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { createPostgresPool } from '../data/postgres-pool.js';
+import fs from 'node:fs';
+
+const productionBlueprint = fs.readFileSync(new URL('../render.production.yaml', import.meta.url), 'utf8');
+assert.match(productionBlueprint, /key: DATABASE_PROVIDER\s+value: neon/);
+assert.match(productionBlueprint, /key: DATABASE_DRIVER\s+value: pg-native/);
+assert.doesNotMatch(productionBlueprint, /^\s*- key: PGSSLMODE\b/m);
 
 const require = createRequire(import.meta.url);
 const { parse: parsePgConnectionString } = require('pg-connection-string');
@@ -12,6 +18,12 @@ const neonEnv = {
   DATABASE_DRIVER: 'pg-native',
   NODE_ENV: 'test',
   PGSSLMODE: 'disable'
+};
+const explicitProductionEnv = {
+  SHWETA_DEPLOYMENT_ENV: 'production',
+  DATABASE_PROVIDER: 'neon',
+  DATABASE_DRIVER: 'pg-native',
+  NODE_ENV: 'production'
 };
 let jsPoolCreations = 0;
 let nativePoolCreations = 0;
@@ -81,6 +93,16 @@ assert.throws(
   /DATABASE_PROVIDER=neon and DATABASE_DRIVER=pg-native together/i,
   'pg-native cannot be enabled without explicit Neon provider selection'
 );
+for (const invalid of [
+  { ...explicitProductionEnv, DATABASE_PROVIDER: undefined },
+  { ...explicitProductionEnv, DATABASE_PROVIDER: 'render' },
+  { ...explicitProductionEnv, DATABASE_DRIVER: undefined },
+  { ...explicitProductionEnv, DATABASE_DRIVER: 'node-postgres' },
+  { ...explicitProductionEnv, DATABASE_DRIVER: 'pg' }
+]) {
+  assert.throws(() => createPostgresPool(neonUrl, {}, { env: invalid, pgModule: fakePg }),
+    /Production PostgreSQL connections require DATABASE_PROVIDER=neon and DATABASE_DRIVER=pg-native/);
+}
 assert.throws(
   () => createPostgresPool('postgres://user:pass@dpg-test-a/app?channel_binding=require', {}, {
     env: neonEnv, pgModule: fakePg
@@ -171,6 +193,16 @@ createPostgresPool(
 const optionsUrl = lastNativeConfig.nativeConnectionString;
 assert.match(optionsUrl, /options=-c%20search_path%3Dnative_test/,
   'native libpq URI encodes spaces using RFC percent encoding');
+
+const nativeLoadsBeforeProduction = nativeLoads;
+const nativePoolsBeforeProduction = nativePoolCreations;
+const productionNeonPool = createPostgresPool(neonUrl, {}, {
+  env: explicitProductionEnv, pgModule: fakePg
+});
+assert.ok(productionNeonPool instanceof FakeNativePool,
+  'explicit production identity with Neon and pg-native selects the native adapter');
+assert.equal(nativeLoads, nativeLoadsBeforeProduction + 1);
+assert.equal(nativePoolCreations, nativePoolsBeforeProduction + 1);
 
 const missingNativePg = {
   Pool: FakeJsPool,

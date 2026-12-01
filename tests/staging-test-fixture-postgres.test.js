@@ -53,6 +53,8 @@ fixtureUrl.pathname = `/${STAGING_TEST_DATABASE_NAME}`;
 const fixtureEnv = {
   ...process.env,
   NODE_ENV: 'production',
+  RENDER: 'true',
+  RENDER_SERVICE_NAME: 'shweta-studio-staging-api',
   STORAGE_BACKEND: 'postgres',
   SHWETA_RUNTIME_MODE: 'staging-fixture',
   SHWETA_STAGING_TEST_FIXTURE: 'enabled',

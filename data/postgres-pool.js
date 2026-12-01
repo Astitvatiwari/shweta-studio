@@ -68,6 +68,10 @@ function requestedDriver(env) {
   const provider = String(env.DATABASE_PROVIDER || '').trim().toLowerCase();
   const driver = String(env.DATABASE_DRIVER || '').trim().toLowerCase();
 
+  if (env.SHWETA_DEPLOYMENT_ENV === 'production' && (provider !== 'neon' || driver !== 'pg-native')) {
+    throw new Error('Production PostgreSQL connections require DATABASE_PROVIDER=neon and DATABASE_DRIVER=pg-native.');
+  }
+
   if (!provider && !driver) return 'node-postgres';
   if (provider === 'render' && (!driver || driver === 'node-postgres' || driver === 'pg')) {
     return 'node-postgres';

@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createPostgresPool } from '../data/postgres-pool.js';
+import { resolveDeploymentEnvironment } from '../security/deployment-environment.js';
 import {
   assertStagingTestDatabaseIsEmpty,
   resolveStagingTestFixtureConfig,
@@ -11,15 +11,38 @@ import {
 const here = path.dirname(fileURLToPath(import.meta.url));
 const migrationsDir = path.resolve(here, '../db/migrations');
 
-const fixtureConfig = resolveStagingTestFixtureConfig(process.env, { purpose: 'migration' });
-const migrationUrl = fixtureConfig.enabled
-  ? fixtureConfig.databaseUrl
-  : (process.env.MIGRATION_DATABASE_URL || process.env.DATABASE_URL);
-if (!migrationUrl) {
-  console.error('MIGRATION_DATABASE_URL or DATABASE_URL is required to run database migrations.');
+let deploymentEnvironment;
+try {
+  deploymentEnvironment = resolveDeploymentEnvironment(process.env);
+} catch (error) {
+  console.error(error.message);
   process.exit(1);
 }
-
+const productionDeployment = deploymentEnvironment === 'production';
+if (productionDeployment &&
+    (String(process.env.DATABASE_PROVIDER || '').trim().toLowerCase() !== 'neon' ||
+     String(process.env.DATABASE_DRIVER || '').trim().toLowerCase() !== 'pg-native')) {
+  console.error('Production migrations require DATABASE_PROVIDER=neon and DATABASE_DRIVER=pg-native.');
+  process.exit(1);
+}
+const fixtureConfig = resolveStagingTestFixtureConfig(process.env, { purpose: 'migration' });
+if (productionDeployment && fixtureConfig.enabled) {
+  console.error('Production migrations cannot use staging test fixtures.');
+  process.exit(1);
+}
+const migrationUrl = fixtureConfig.enabled
+  ? fixtureConfig.databaseUrl
+  : productionDeployment
+    ? process.env.MIGRATION_DATABASE_URL
+    : (process.env.MIGRATION_DATABASE_URL || process.env.DATABASE_URL);
+if (!migrationUrl) {
+  console.error(productionDeployment
+    ? 'MIGRATION_DATABASE_URL is required for production migrations.'
+    : 'MIGRATION_DATABASE_URL or DATABASE_URL is required to run database migrations.');
+  process.exit(1);
+}
+// Load the PostgreSQL adapter only after all guards have passed.
+const { createPostgresPool } = await import('../data/postgres-pool.js');
 const pool = createPostgresPool(migrationUrl, {
   max: 2,
   connectionTimeoutMillis: 10000

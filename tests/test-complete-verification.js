@@ -353,13 +353,15 @@ async function testComplete() {
     console.log('Checkout created a demo order, handled payment-window cancellation, and displayed the non-paid test state.');
 
     const confirmationCases = [
-      ['confirmed', 'Acquisition Confirmed', true],
-      ['payment_pending', 'Payment Pending', false],
-      ['failed', 'Payment Not Completed', false],
-      ['cancelled', 'Checkout Cancelled', false],
-      ['expired', 'Reservation Expired', false],
-      ['demo_simulated', 'Test Checkout', false],
-      ['unrecognized', 'Confirmation Unavailable', false]
+      ['confirmed', null, 'Acquisition Confirmed', true],
+      ['payment_pending', null, 'Payment Pending', false],
+      ['failed', null, 'Payment Not Completed', false],
+      ['cancelled', null, 'Checkout Cancelled', false],
+      ['expired', null, 'Reservation Expired', false],
+      ['refund_required', 'reservation_unavailable', 'Payment Requires Studio Review', false],
+      ['refund_required', 'additional_capture', 'Additional Payment Requires Studio Review', false],
+      ['demo_simulated', null, 'Test Checkout', false],
+      ['unrecognized', null, 'Confirmation Unavailable', false]
     ];
     let confirmationResponse = { status: 200, body: { success: true, status: '' } };
     await checkoutSuccessPage.route('**/api/checkout/order-status**', route => route.fulfill({
@@ -367,9 +369,9 @@ async function testComplete() {
       contentType: 'application/json',
       body: JSON.stringify(confirmationResponse.body)
     }));
-    for (const [status, expectedTitle, receiptVisible] of confirmationCases) {
-      confirmationResponse = { status: 200, body: { success: true, status } };
-      await checkoutSuccessPage.goto(`http://localhost:3000/order-confirmation.html?orderId=ORD-BROWSER-${status}`, { waitUntil: 'domcontentloaded' });
+    for (const [status, refundScenario, expectedTitle, receiptVisible] of confirmationCases) {
+      confirmationResponse = { status: 200, body: { success: true, status, ...(refundScenario ? { refundScenario } : {}) } };
+      await checkoutSuccessPage.goto(`http://localhost:3000/order-confirmation.html?orderId=ORD-BROWSER-${status}-${refundScenario || 'standard'}`, { waitUntil: 'domcontentloaded' });
       await checkoutSuccessPage.getByRole('heading', { name: expectedTitle }).waitFor();
       if ((await checkoutSuccessPage.locator('#confirm-receipt').isVisible()) !== receiptVisible) {
         throw new Error(`Receipt visibility was incorrect for confirmation state ${status}.`);

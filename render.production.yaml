@@ -1,0 +1,49 @@
+# Production-only Render service definition. Local preparation only; do not sync
+# until production data reconciliation, region, and launch approvals are complete.
+# 6e2fee694652439174359802d6ea1eaa9d40733a is the approved BASE commit only.
+# Deploy only the final reviewed and approved commit containing Pass 1 and Pass 2.
+# A branch link is mutable and does not pin an immutable commit.
+# Verify the assigned HTTPS hostname after service creation before changing Netlify routing.
+# 0.5c-512mb is paid compute; this file does not create or activate a service.
+services:
+  - type: web
+    name: shweta-studio-production-api
+    repo: https://github.com/Astitvatiwari/shweta-studio
+    branch: fix/staging-webhook-isolation
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: 0.5c-512mb
+    healthCheckPath: /healthz
+    autoDeployTrigger: 'off'
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SHWETA_DEPLOYMENT_ENV
+        value: production
+      - key: STORAGE_BACKEND
+        value: postgres
+      - key: DATABASE_PROVIDER
+        value: neon
+      - key: DATABASE_DRIVER
+        value: pg-native
+      - key: STOREFRONT_ORIGINS
+        value: https://shwetastudio.com
+      - key: ALLOW_DEMO_CHECKOUT
+        value: "false"
+      - key: CHECKOUT_RESERVATION_TTL_MS
+        value: "900000"
+      - key: API_RATE_LIMIT_PER_PROXY
+        value: "600"
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_API_KEY
+        sync: false
+      - key: NETLIFY_PROXY_SIGNING_SECRET
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false

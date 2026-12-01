@@ -194,7 +194,7 @@ export async function submitOriginalPurchase(event) {
         document.getElementById('receipt-title').innerText = order.artworkTitle;
         document.getElementById('receipt-code').innerText = order.inventoryCode;
         document.getElementById('receipt-price').innerText = order.price || window.artworkConfig?.pricePrimary;
-        document.getElementById('receipt-customer').innerText = order.customer.name;
+        document.getElementById('receipt-customer').innerText = customerName;
         success.style.display = 'block';
       }
     } else if (res.status === 409) {

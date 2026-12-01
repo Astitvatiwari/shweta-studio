@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import net from 'node:net';
+import { resolveDeploymentEnvironment } from '../security/deployment-environment.js';
 
 async function unusedPort() {
   const socket = net.createServer();
@@ -15,14 +16,26 @@ const port = await unusedPort();
 const signingSecret = 'isolated-test-netlify-secret';
 const adminSecret = 'isolated-test-admin-secret-32-bytes-min';
 const databaseUrl = 'postgres://testuser:testpassword@127.0.0.1:1/not-a-real-database';
+const securityTestIdentity = {
+  NODE_ENV: 'production', SHWETA_DEPLOYMENT_ENV: 'staging', RENDER: 'true',
+  RENDER_SERVICE_NAME: 'shweta-studio-staging-api'
+};
+assert.equal(resolveDeploymentEnvironment(securityTestIdentity), 'staging',
+  'this test covers production-mode middleware under staging identity, not production startup validation');
 const child = spawn(process.execPath, ['--input-type=module', '-e',
   "import { startServer } from './server.js'; await startServer(); console.log('SECURITY_TEST_READY');"], {
   cwd: process.cwd(),
   env: {
     ...process.env,
-    NODE_ENV: 'production', STORAGE_BACKEND: 'postgres', DATABASE_URL: databaseUrl,
+    ...securityTestIdentity,
+    STORAGE_BACKEND: 'postgres', DATABASE_URL: databaseUrl,
+    DATABASE_PROVIDER: 'render', DATABASE_DRIVER: 'pg',
     PGSSLMODE: 'require', PORT: String(port), NETLIFY_PROXY_SIGNING_SECRET: signingSecret,
-    ADMIN_API_KEY: adminSecret, STOREFRONT_ORIGINS: 'https://shwetastudio.com'
+    ADMIN_API_KEY: adminSecret, STOREFRONT_ORIGINS: 'https://shwetastudio.com',
+    ALLOW_DEMO_CHECKOUT: 'false',
+    RAZORPAY_KEY_ID: 'rzp_live_syntheticsecuritytest',
+    RAZORPAY_KEY_SECRET: 'synthetic_security_test_key_secret',
+    RAZORPAY_WEBHOOK_SECRET: 'synthetic_security_test_webhook_secret'
   },
   stdio: ['ignore', 'pipe', 'pipe']
 });
@@ -39,7 +52,7 @@ try {
     if (child.exitCode !== null) throw new Error(`Production test server exited early: ${output}`);
     await new Promise(resolve => setTimeout(resolve, 50));
   }
-  assert.ok(output.includes('SECURITY_TEST_READY'), 'isolated production-mode server started');
+  assert.ok(output.includes('SECURITY_TEST_READY'), 'isolated server started with production-mode middleware and staging identity');
 
   const base = `http://127.0.0.1:${port}`;
   const health = await fetch(`${base}/healthz`);
@@ -77,7 +90,7 @@ try {
   });
   assert.equal(wrongContentType.status, 415, 'state-changing API requires JSON content type');
 
-  console.log('Production security regression checks passed.');
+  console.log('Production-mode middleware checks under staging identity passed.');
 } finally {
   child.kill('SIGTERM');
 }

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { runtimeCatalog, stagingTestFixtureConfig } from './runtime-catalog.js';
 import { verifyStagingTestDatabaseIdentity } from './staging-test-fixture.js';
 import { createPostgresPool } from './postgres-pool.js';
+import { catalogRecord } from './catalog-record.js';
 import {
   calculatePreparationTime,
   getAuthoritativePrice,
@@ -62,34 +63,6 @@ function makeOrderId(prefix = 'ORD') {
   return `${prefix}-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
-function catalogRecord(art) {
-  const code = art.inventoryCode.trim().toUpperCase();
-  const status = art.availability || 'Available';
-  const reserved = status === 'Reserved';
-  const item = {
-    id: art.id,
-    inventoryCode: code,
-    slug: art.slug,
-    title: art.title,
-    category: art.category,
-    medium: art.medium,
-    price: art.price,
-    initialAvailability: art.availability,
-    originalQuantity: reserved ? 0 : 1,
-    status,
-    reservationType: reserved ? 'manual_studio' : null,
-    reservedUntil: null,
-    reservedOrderId: null,
-    preparationTime: calculatePreparationTime(art),
-    image: art.cardImage || art.images?.[0] || null,
-    cardImage: art.cardImage || art.images?.[0] || null,
-    soldAt: null,
-    orderId: null,
-    lastUpdated: new Date().toISOString()
-  };
-  return { code, item };
-}
-
 function formatPrice(amount, domestic) {
   return domestic ? `₹${amount.toLocaleString('en-IN')}` : `$${amount.toLocaleString('en-US')}`;
 }
@@ -122,7 +95,7 @@ export function createPostgresStore({ query = pool.query.bind(pool), transaction
   }
 
   async function seedCatalog(client) {
-    const records = catalog.map(catalogRecord);
+    const records = catalog.map(art => catalogRecord(art, calculatePreparationTime));
     await client.query(
       `INSERT INTO inventory
         (inventory_code, status, original_quantity, reservation_type, reserved_until, reserved_order_id, data, updated_at)
@@ -139,7 +112,7 @@ export function createPostgresStore({ query = pool.query.bind(pool), transaction
   async function expireHolds(client) {
     const candidates = await client.query(
       `SELECT DISTINCT reserved_order_id FROM inventory
-       WHERE reservation_type='checkout_hold' AND reserved_until <= now()
+       WHERE reservation_type='checkout_hold' AND reserved_until <= clock_timestamp()
        AND reserved_order_id IS NOT NULL ORDER BY reserved_order_id`
     );
     for (const { reserved_order_id: orderId } of candidates.rows) {
@@ -149,7 +122,7 @@ export function createPostgresStore({ query = pool.query.bind(pool), transaction
       const order = asOrder(orderResult.rows[0]);
       const expired = await client.query(
         `SELECT * FROM inventory WHERE reserved_order_id=$1 AND reservation_type='checkout_hold'
-         AND reserved_until <= now() ORDER BY inventory_code FOR UPDATE`, [orderId]
+         AND reserved_until <= clock_timestamp() ORDER BY inventory_code FOR UPDATE`, [orderId]
       );
       if (!expired.rowCount) continue;
       const timestamp = new Date().toISOString();
@@ -329,8 +302,13 @@ export function createPostgresStore({ query = pool.query.bind(pool), transaction
         }
 
         const orderId = makeOrderId();
-        const now = new Date();
-        const expires = new Date(now.getTime() + CHECKOUT_RESERVATION_TTL_MS);
+        const reservationClock = await client.query(
+          `SELECT clock_timestamp() AS reserved_at,
+                  clock_timestamp() + ($1::bigint * interval '1 millisecond') AS reserved_until`,
+          [CHECKOUT_RESERVATION_TTL_MS]
+        );
+        const now = new Date(reservationClock.rows[0].reserved_at);
+        const expires = new Date(reservationClock.rows[0].reserved_until);
         for (const code of originals) {
           const item = inventory[code];
           const reserved = { ...item, originalQuantity: 0, status: 'Reserved', reservationType: 'checkout_hold',
@@ -402,47 +380,96 @@ export function createPostgresStore({ query = pool.query.bind(pool), transaction
       const order = asOrder(rows[0]);
       if (!order) return { success: false, statusCode: 404, error: `Order ${orderId} not found.` };
       const current = order.paymentStatus || 'payment_pending';
-      if (current === paymentStatus) {
+
+      const recordEvent = async () => {
+        if (!eventId) return { success: true, duplicate: false };
+        const inserted = await client.query(`INSERT INTO payment_events (event_id,event_type,order_id,razorpay_payment_id)
+          VALUES ($1,$2,$3,$4) ON CONFLICT (event_id) DO NOTHING RETURNING event_id`,
+        [eventId, eventType || 'unknown', orderId, razorpayPaymentId]);
+        if (inserted.rowCount) return { success: true, duplicate: false };
+        const prior = await client.query('SELECT order_id, event_type, razorpay_payment_id FROM payment_events WHERE event_id=$1', [eventId]);
+        const row = prior.rows[0];
+        if (row?.order_id !== orderId || row?.event_type !== (eventType || 'unknown') ||
+            row?.razorpay_payment_id !== razorpayPaymentId) {
+          return { success: false, statusCode: 409, error: 'Payment event ID is already associated with different payment data.' };
+        }
+        return { success: true, duplicate: true };
+      };
+
+      const priorCapturedIds = Array.isArray(order.capturedPaymentIds) ? [...order.capturedPaymentIds] : [];
+      if (['confirmed', 'refund_required'].includes(current) && order.razorpayPaymentId &&
+          !priorCapturedIds.includes(order.razorpayPaymentId)) {
+        priorCapturedIds.push(order.razorpayPaymentId);
+      }
+      const isCapture = paymentStatus === 'confirmed' && typeof razorpayPaymentId === 'string' && razorpayPaymentId.length > 0;
+      const alreadyCaptured = current === 'confirmed' || current === 'refund_required';
+      if (isCapture && alreadyCaptured && priorCapturedIds.includes(razorpayPaymentId)) {
+        if (current === 'confirmed' && order.razorpayPaymentId !== razorpayPaymentId) {
+          return { success: false, statusCode: 409, error: 'A different payment is already associated with this order.' };
+        }
+        const event = await recordEvent();
+        if (!event.success) return event;
+        return { success: true, duplicate: true, requiresRefund: current === 'refund_required', order };
+      }
+
+      if (current === paymentStatus && !(isCapture && alreadyCaptured &&
+          order.razorpayPaymentId && order.razorpayPaymentId !== razorpayPaymentId)) {
         if (razorpayPaymentId && order.razorpayPaymentId && order.razorpayPaymentId !== razorpayPaymentId) {
           return { success: false, statusCode: 409, error: 'A different payment is already associated with this order.' };
         }
-        if (eventId) {
-          const event = await client.query(`INSERT INTO payment_events (event_id,event_type,order_id,razorpay_payment_id)
-            VALUES ($1,$2,$3,$4) ON CONFLICT (event_id) DO NOTHING RETURNING event_id`, [eventId, eventType || 'unknown', orderId, razorpayPaymentId]);
-          if (!event.rowCount) {
-            const prior = await client.query('SELECT order_id FROM payment_events WHERE event_id=$1', [eventId]);
-            if (prior.rows[0]?.order_id !== orderId) return { success: false, statusCode: 409, error: 'Payment event ID is already associated with another order.' };
-            return { success: true, duplicate: true, order, message: 'Payment event already processed.' };
-          }
-        }
-        return { success: true, order };
+        const event = await recordEvent();
+        if (!event.success) return event;
+        return { success: true, duplicate: event.duplicate, order };
       }
-      if (!(transitions[current] || []).includes(paymentStatus)) return { success: false, statusCode: 400,
-        error: `Invalid payment status transition from "${current}" to "${paymentStatus}".` };
+
       const linkedItems = await client.query(`SELECT i.* FROM inventory i
         LEFT JOIN order_items oi ON oi.inventory_code=i.inventory_code AND oi.order_id=$1 AND oi.purchase_type='original'
         WHERE oi.order_id=$1 OR (i.reservation_type='checkout_hold' AND i.reserved_order_id=$1)
         ORDER BY i.inventory_code FOR UPDATE OF i`, [orderId]);
       const timestamp = new Date().toISOString();
+      let resultingStatus = paymentStatus;
+      let reconciliationReason = null;
+      let capturedPaymentIds = priorCapturedIds;
+
       if (paymentStatus === 'confirmed') {
+        if (razorpayPaymentId && !capturedPaymentIds.includes(razorpayPaymentId)) {
+          capturedPaymentIds = [...capturedPaymentIds, razorpayPaymentId];
+        }
+        const databaseClock = await client.query('SELECT clock_timestamp() AS checked_at');
+        const checkedAt = new Date(databaseClock.rows[0].checked_at);
+        const priorCaptureConflict = alreadyCaptured && order.razorpayPaymentId &&
+          order.razorpayPaymentId !== razorpayPaymentId;
+        const terminalOrder = ['failed', 'cancelled', 'expired', 'demo_simulated'].includes(current);
+        let fulfillable = linkedItems.rows.length > 0 && !priorCaptureConflict && !terminalOrder;
         for (const row of linkedItems.rows) {
           const currentItem = asInventory(row);
           if (row.status === 'Sold' && currentItem.orderId === orderId) continue;
-          if (row.reservation_type !== 'checkout_hold' || row.reserved_order_id !== orderId) {
-            return { success: false, statusCode: 409, error: 'Artwork reservation expired or is no longer held by this order.' };
-          }
+          if (row.reservation_type !== 'checkout_hold' || row.reserved_order_id !== orderId ||
+              !row.reserved_until || new Date(row.reserved_until) <= checkedAt) fulfillable = false;
+        }
+        if (!fulfillable) {
+          resultingStatus = 'refund_required';
+          reconciliationReason = priorCaptureConflict ? 'multiple_captured_payments'
+            : terminalOrder ? `capture_after_${current}`
+              : linkedItems.rows.some(row => row.reservation_type === 'checkout_hold' &&
+                row.reserved_order_id === orderId && row.reserved_until && new Date(row.reserved_until) <= checkedAt)
+                ? 'capture_after_reservation_expiry' : 'reservation_unavailable_at_capture';
         }
       }
-      if (eventId) {
-        const event = await client.query(`INSERT INTO payment_events (event_id,event_type,order_id,razorpay_payment_id)
-          VALUES ($1,$2,$3,$4) ON CONFLICT (event_id) DO NOTHING RETURNING event_id`, [eventId, eventType || 'unknown', orderId, razorpayPaymentId]);
-        if (!event.rowCount) {
-          const prior = await client.query('SELECT order_id FROM payment_events WHERE event_id=$1', [eventId]);
-          if (prior.rows[0]?.order_id !== orderId) return { success: false, statusCode: 409, error: 'Payment event ID is already associated with another order.' };
-          return { success: true, duplicate: true, order, message: 'Payment event already processed.' };
-        }
+
+      const allowedTransition = (transitions[current] || []).includes(paymentStatus);
+      if (!allowedTransition && resultingStatus !== 'refund_required') return { success: false, statusCode: 400,
+        error: `Invalid payment status transition from "${current}" to "${paymentStatus}".` };
+      if (resultingStatus === 'refund_required' && !isCapture) {
+        return { success: false, statusCode: 400,
+          error: `Invalid payment status transition from "${current}" to "${paymentStatus}".` };
       }
-      if (paymentStatus === 'confirmed') {
+
+      const event = await recordEvent();
+      if (!event.success) return event;
+      if (event.duplicate) return { success: true, duplicate: true, requiresRefund: current === 'refund_required', order };
+
+      if (resultingStatus === 'confirmed') {
         for (const row of linkedItems.rows) {
           const currentItem = asInventory(row);
           if (row.status === 'Sold' && currentItem.orderId === orderId) continue;
@@ -452,7 +479,7 @@ export function createPostgresStore({ query = pool.query.bind(pool), transaction
             reserved_until=NULL, reserved_order_id=NULL, data=$2::jsonb, updated_at=now() WHERE inventory_code=$1`,
           [row.inventory_code, safeJson(item)]);
         }
-      } else if (['failed', 'cancelled', 'expired'].includes(paymentStatus)) {
+      } else if (['failed', 'cancelled', 'expired', 'refund_required'].includes(resultingStatus)) {
         for (const row of linkedItems.rows) {
           if (row.reservation_type !== 'checkout_hold' || row.reserved_order_id !== orderId) continue;
           const item = { ...asInventory(row), status: 'Available', originalQuantity: 1, reservationType: null,
@@ -462,14 +489,28 @@ export function createPostgresStore({ query = pool.query.bind(pool), transaction
           [row.inventory_code, safeJson(item)]);
         }
       }
-      order.paymentStatus = paymentStatus;
-      if (razorpayPaymentId) order.razorpayPaymentId = razorpayPaymentId;
+      order.paymentStatus = resultingStatus;
+      // Keep the first captured payment as the canonical order reference. Any
+      // later distinct captures remain recorded in capturedPaymentIds and
+      // trigger reconciliation without replacing the original reference.
+      if (isCapture && !order.razorpayPaymentId) {
+        order.razorpayPaymentId = razorpayPaymentId;
+      }
+      if (paymentStatus === 'confirmed') {
+        order.capturedPaymentIds = capturedPaymentIds;
+        order.capturedAt = order.capturedAt || timestamp;
+        if (resultingStatus === 'refund_required') {
+          order.refundRequiredAt = order.refundRequiredAt || timestamp;
+          order.reconciliationReason = reconciliationReason || order.reconciliationReason || 'captured_payment_requires_review';
+        }
+      }
       if (transactionId) order.transactionId = transactionId;
-      if (paymentStatus === 'confirmed') order.confirmedAt = timestamp;
+      if (resultingStatus === 'confirmed') order.confirmedAt = timestamp;
       order.updatedAt = timestamp;
       await client.query(`UPDATE orders SET payment_status=$2, razorpay_payment_id=COALESCE($3,razorpay_payment_id),
-        order_data=$4::jsonb, updated_at=now() WHERE order_id=$1`, [orderId, paymentStatus, razorpayPaymentId, safeJson(order)]);
-      return { success: true, order };
+        order_data=$4::jsonb, updated_at=now() WHERE order_id=$1`,
+      [orderId, resultingStatus, order.razorpayPaymentId || null, safeJson(order)]);
+      return { success: true, requiresRefund: resultingStatus === 'refund_required', order };
     });
   }
 

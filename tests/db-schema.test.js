@@ -8,7 +8,8 @@ import { safeAdminKeyMatch, verifyNetlifyProxySignature } from '../security/requ
 import { postgresConnectionOptions } from '../data/postgres-connection.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const migration = await fs.readFile(path.join(root, 'db/migrations/001_initial_schema.sql'), 'utf8');
+const migrations = await Promise.all(['001_initial_schema.sql', '002_refund_required_payment_status.sql']
+  .map(file => fs.readFile(path.join(root, 'db/migrations', file), 'utf8')));
 const db = new PGlite();
 process.env.DATABASE_URL = 'postgres://schema-test:unused@127.0.0.1:1/schema_test';
 const { createPostgresStore } = await import('../data/inventory-postgres-store.js');
@@ -18,7 +19,7 @@ const store = createPostgresStore({
 });
 
 try {
-  await db.exec(migration);
+  for (const migration of migrations) await db.exec(migration);
   await db.query(`INSERT INTO inventory (inventory_code, status, original_quantity, data)
     VALUES ('SS-PT-006', 'Available', 1, '{"inventoryCode":"SS-PT-006"}')`);
   await db.query(`INSERT INTO orders (order_id, client_request_id, order_type, payment_status, order_data)
@@ -108,11 +109,21 @@ try {
   await db.query(`UPDATE inventory SET reserved_until=now() - interval '1 second' WHERE inventory_code=$1`, [expiryCode]);
   await store.cleanExpiredReservations();
   const lateCapture = await store.updateOrderPaymentStatus(expiryOrder.order.orderId, {
-    paymentStatus: 'confirmed', razorpayPaymentId: 'pay_late_capture'
+    paymentStatus: 'confirmed', razorpayPaymentId: 'pay_late_capture',
+    eventId: 'evt_late_capture', eventType: 'payment.captured'
   });
-  assert.equal(lateCapture.success, false, 'a capture after its hold expires is flagged for reconciliation');
-  assert.equal(lateCapture.statusCode, 400, 'expired orders reject a late confirmed transition');
-  assert.equal((await store.getArtworkInventory(expiryCode)).status, 'Available', 'late capture does not sell an artwork held by another order');
+  assert.equal(lateCapture.success, true, 'a verified capture after expiry is durably accepted for reconciliation');
+  assert.equal(lateCapture.order.paymentStatus, 'refund_required');
+  assert.equal(lateCapture.order.reconciliationReason, 'capture_after_expired');
+  assert.equal((await store.getArtworkInventory(expiryCode)).status, 'Available', 'late capture does not sell released artwork');
+  const lateReplay = await store.updateOrderPaymentStatus(expiryOrder.order.orderId, {
+    paymentStatus: 'confirmed', razorpayPaymentId: 'pay_late_capture',
+    eventId: 'evt_late_capture', eventType: 'payment.captured'
+  });
+  assert.equal(lateReplay.success, true);
+  assert.equal(lateReplay.duplicate, true, 'duplicate late capture event is idempotent');
+  const lateEvents = await db.query('SELECT count(*)::int AS count FROM payment_events WHERE order_id=$1', [expiryOrder.order.orderId]);
+  assert.equal(lateEvents.rows[0].count, 1, 'late capture retains one durable financial event');
 
   const signingSecret = 'test-only-proxy-secret';
   const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');

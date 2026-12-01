@@ -1,5 +1,40 @@
+import { resolveDeploymentEnvironment } from '../security/deployment-environment.js';
+
 const RAZORPAY_ORDERS_URL = 'https://api.razorpay.com/v1/orders';
 const RAZORPAY_PAYMENTS_URL = 'https://api.razorpay.com/v1/payments';
+
+export function assertProductionCheckoutConfiguration(env = process.env) {
+  if (resolveDeploymentEnvironment(env) !== 'production') return true;
+  const errors = [];
+  if (env.STORAGE_BACKEND !== 'postgres') errors.push('STORAGE_BACKEND must be postgres');
+  if (String(env.DATABASE_PROVIDER || '').trim().toLowerCase() !== 'neon') {
+    errors.push('DATABASE_PROVIDER must be neon');
+  }
+  if (String(env.DATABASE_DRIVER || '').trim().toLowerCase() !== 'pg-native') {
+    errors.push('DATABASE_DRIVER must be pg-native');
+  }
+  if (typeof env.DATABASE_URL !== 'string' || !env.DATABASE_URL.trim()) {
+    errors.push('DATABASE_URL is required for production PostgreSQL storage');
+  }
+  if (typeof env.MIGRATION_DATABASE_URL === 'string' && env.MIGRATION_DATABASE_URL.trim()) {
+    errors.push('MIGRATION_DATABASE_URL must not be supplied to the production API');
+  }
+  if (!/^rzp_live_[A-Za-z0-9]+$/.test(env.RAZORPAY_KEY_ID || '')) {
+    errors.push('RAZORPAY_KEY_ID must be a live-mode rzp_live_ key');
+  }
+  if (typeof env.RAZORPAY_KEY_SECRET !== 'string' || !env.RAZORPAY_KEY_SECRET.trim()) {
+    errors.push('RAZORPAY_KEY_SECRET is required');
+  }
+  if (typeof env.RAZORPAY_WEBHOOK_SECRET !== 'string' || !env.RAZORPAY_WEBHOOK_SECRET.trim()) {
+    errors.push('RAZORPAY_WEBHOOK_SECRET is required');
+  }
+  if (env.ALLOW_DEMO_CHECKOUT !== 'false') errors.push('ALLOW_DEMO_CHECKOUT must be false');
+  if (env.SHWETA_RUNTIME_MODE === 'staging-fixture' || env.SHWETA_STAGING_TEST_FIXTURE === 'enabled') {
+    errors.push('staging test fixtures must be disabled');
+  }
+  if (errors.length) throw new Error('Production startup configuration is invalid: ' + errors.join('; ') + '.');
+  return true;
+}
 
 function networkFailure(error) {
   let current = error;
