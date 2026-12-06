@@ -213,8 +213,13 @@ try {
     'temporary fixture schema must be effective in the migration role search_path');
   console.log(`Webhook fixture database=${databaseName}; migration_role=${appRole}; search_path=${schema}; schema grants=USAGE,CREATE on fixture schema only.`);
 
-  const migration = await fs.readFile(new URL('../db/migrations/001_initial_schema.sql', import.meta.url), 'utf8');
-  await appPool.query(migration);
+  for (const migrationFile of [
+    '001_initial_schema.sql',
+    '002_refund_required_payment_status.sql'
+  ]) {
+    const migration = await fs.readFile(new URL(`../db/migrations/${migrationFile}`, import.meta.url), 'utf8');
+    await appPool.query(migration);
+  }
 
   globalThis.fetch = async (input, init = {}) => {
     const requestUrl = new URL(typeof input === 'string' ? input : input.url);
