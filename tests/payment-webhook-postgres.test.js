@@ -382,10 +382,40 @@ try {
   });
   assert.equal(replacement.success, true);
   const lateCallback = await sendCheckoutVerification(lateOrder, latePaymentId);
-  assert.equal(lateCallback.response.status, 400, 'expired order cannot be auto-confirmed after its reservation ended');
+  assert.equal(lateCallback.response.status, 200, 'the verified capture is acknowledged for reconciliation');
+  assert.equal(lateCallback.body.success, true);
+  assert.equal(lateCallback.body.paymentCaptured, true);
+  assert.equal(lateCallback.body.refundRequired, true);
+  assert.equal(lateCallback.body.order.paymentStatus, 'refund_required');
+  assert.equal(Object.hasOwn(lateCallback.body.order, 'razorpayPaymentId'), false);
+
+  const lateEvent = eventFor(lateOrder, latePaymentId);
+  const providerCallsBeforeLateReplay = providerCalls;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const replay = await sendWebhook(lateEvent, 'evt-phase6-late-capture');
+    assert.equal(replay.response.status, 200);
+    assert.deepEqual(replay.body, { success: true, received: true, duplicate: true, refundRequired: true });
+  }
+  assert.equal(providerCalls, providerCallsBeforeLateReplay, 'the recorded capture does not require another provider lookup');
+
+  const lateRows = await appPool.query(`SELECT payment_status, razorpay_payment_id, order_data,
+      (SELECT count(*)::int FROM payment_events WHERE order_id=orders.order_id) AS event_count
+    FROM orders WHERE order_id=$1`, [lateOrder.orderId]);
+  assert.equal(lateRows.rowCount, 1);
+  const lateRow = lateRows.rows[0];
+  assert.equal(lateRow.payment_status, 'refund_required');
+  assert.equal(lateRow.razorpay_payment_id, latePaymentId);
+  assert.deepEqual(lateRow.order_data.capturedPaymentIds, [latePaymentId]);
+  assert.ok(lateRow.order_data.capturedAt);
+  assert.ok(lateRow.order_data.refundRequiredAt);
+  assert.equal(lateRow.order_data.reconciliationReason, 'capture_after_expired');
+  assert.equal(lateRow.event_count, 1, 'webhook replay records the signed event once');
+
   const protectedInventory = await store.getArtworkInventory(lateOrder.inventoryCode);
   assert.equal(protectedInventory.status, 'Reserved');
   assert.equal(protectedInventory.reservedOrderId, replacement.order.orderId);
+  assert.equal(protectedInventory.reservationType, 'checkout_hold');
+  assert.equal(protectedInventory.originalQuantity, 0);
 
   // A signed capture event cannot confirm a payment that Razorpay still reports
   // as authorized/pending/failed.

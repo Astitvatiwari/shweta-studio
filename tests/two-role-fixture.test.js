@@ -118,7 +118,9 @@ try {
   console.log('Two-role fixture: migration, runtime identity, DML, DDL rejection, marker and transaction rollback passed.');
 } finally {
   await appPool?.end();await migrationPool?.end();await provision?.end();
-  if(createdDb) await admin.query(`DROP DATABASE ${db} WITH (FORCE)`);
+  // Pools close their sockets before PostgreSQL necessarily finishes ending the sessions.
+  // A normal drop waits for that teardown and fails if a connection is still in use.
+  if(createdDb) await admin.query(`DROP DATABASE ${db}`);
   for(const role of createdRoles) await admin.query(`DROP ROLE ${role}`);
   await admin.end();
 }
