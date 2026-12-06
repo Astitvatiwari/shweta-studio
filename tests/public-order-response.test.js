@@ -7,6 +7,8 @@ const internalOrder = {
   artworkTitle: 'Synthetic Artwork',
   inventoryCode: 'SS-TEST-001',
   paymentStatus: 'refund_required',
+  status: 'quotation_pending',
+  quotationStatus: 'quote_required',
   total: 'INR 1,000',
   razorpayOrderId: 'order_internal',
   razorpayPaymentId: 'pay_original',
@@ -24,6 +26,8 @@ const publicValue = publicOrder(internalOrder);
 assert.equal(publicValue.orderId, internalOrder.orderId);
 assert.equal(publicValue.artworkTitle, internalOrder.artworkTitle);
 assert.equal(publicValue.total, internalOrder.total);
+assert.equal(publicValue.status, 'quotation_pending', 'customer-safe order status survives public projection');
+assert.equal(publicValue.quotationStatus, 'quote_required', 'quotation state survives public projection');
 for (const field of [
   'razorpayOrderId', 'razorpayPaymentId', 'capturedPaymentIds', 'capturedAt',
   'refundRequiredAt', 'reconciliationReason', 'customer'

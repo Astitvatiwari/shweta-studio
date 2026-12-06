@@ -195,7 +195,7 @@ for secret_url in "$APP_NATIVE_URL" "$APP_HOST_URL" "$ADMIN_HOST_URL" "$POC_URL"
   echo "::add-mask::$secret_url"
 done
 
-echo "Building application Docker test image against pinned libpq 18.6 and Node 24.22.1."
+echo "Building application Docker test image against pinned libpq 18.7 and Node 24.22.1."
 docker build -f tests/docker/pg-native/Dockerfile -t "$APP_IMAGE" .
 image_bytes=$(docker image inspect --format '{{.Size}}' "$APP_IMAGE")
 image_mib=$(awk -v bytes="$image_bytes" 'BEGIN { printf "%.1f", bytes / 1048576 }')
@@ -281,7 +281,7 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     echo
     echo "- Application test image: ${image_mib} MiB"
     echo "- Node image tag: 24.22.1-bookworm-slim"
-    echo "- Application image libpq: 18.6"
+    echo "- Application image libpq: 18.7"
     echo "- Adapter, POC downgrade, inventory, webhook, fixture, TLS, schema, payment, and security checks passed."
   } >> "$GITHUB_STEP_SUMMARY"
 fi

@@ -1,7 +1,7 @@
 FROM node:24.22.1-bookworm-slim AS build
 
-ARG LIBPQ_PACKAGE_VERSION=18.6-1.pgdg12+2
-ARG LIBPQ_EXPECTED_VERSION=18.6
+ARG LIBPQ_PACKAGE_VERSION=18.7-1.pgdg12+2
+ARG LIBPQ_EXPECTED_VERSION=18.7
 ARG LIBPQ_MINIMUM_MAJOR=16
 ENV PG_CONFIG=/usr/bin/pg_config
 ENV NODE_ENV=production
@@ -77,11 +77,12 @@ RUN apt-get update --error-on=any && \
 COPY --from=build /usr/share/keyrings/pgdg.gpg /usr/share/keyrings/pgdg.gpg
 COPY --from=build /etc/apt/sources.list.d/pgdg.list /etc/apt/sources.list.d/pgdg.list
 RUN apt-get update --error-on=any && \
-    apt-get install -y --no-install-recommends libpq5=18.6-1.pgdg12+2 && \
-    test "$(dpkg-query -W -f='${Version}' libpq5)" = '18.6-1.pgdg12+2' && \
+    apt-get install -y --no-install-recommends libpq5=18.7-1.pgdg12+2 && \
+    test "$(dpkg-query -W -f='${Version}' libpq5)" = '18.7-1.pgdg12+2' && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=build /workspace/node_modules ./node_modules
 COPY package.json server.js artworks.js ./
+COPY api/public-order.js ./api/public-order.js
 COPY data/*.js ./data/
 COPY payments/ ./payments/
 COPY security/ ./security/

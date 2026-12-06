@@ -1,7 +1,8 @@
 const PUBLIC_ORDER_FIELDS = Object.freeze([
   'orderId', 'orderType', 'artworkTitle', 'inventoryCode', 'requestedDimensions',
   'price', 'preparationTime', 'items', 'currency', 'subtotal', 'subtotalNumeric',
-  'total', 'paymentStatus', 'reservationExpiresAt', 'shippingNotice', 'createdAt'
+  'total', 'paymentStatus', 'status', 'quotationStatus', 'reservationExpiresAt',
+  'shippingNotice', 'createdAt'
 ]);
 
 export function publicOrder(order) {

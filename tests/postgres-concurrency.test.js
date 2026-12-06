@@ -30,8 +30,13 @@ try {
     options: `-c search_path=${schema}`,
     max: 8
   });
-  const migration = await fs.readFile(new URL('../db/migrations/001_initial_schema.sql', import.meta.url), 'utf8');
-  await scopedPool.query(migration);
+  for (const migrationFile of [
+    '001_initial_schema.sql',
+    '002_refund_required_payment_status.sql'
+  ]) {
+    const migration = await fs.readFile(new URL(`../db/migrations/${migrationFile}`, import.meta.url), 'utf8');
+    await scopedPool.query(migration);
+  }
   process.env.DATABASE_URL = testUrl;
   const { createPostgresStore } = await import('../data/inventory-postgres-store.js');
   const store = createPostgresStore({
@@ -95,18 +100,48 @@ try {
     WHERE inventory_code=$1 AND reserved_order_id=$2`, [expiryCode, expiryOrder.order.orderId]);
   const expired = await store.getArtworkInventory(expiryCode);
   assert.equal(expired.status, 'Available', 'expired checkout reservation is released');
+  const expiredOrderStatus = await scopedPool.query(
+    'SELECT payment_status FROM orders WHERE order_id=$1', [expiryOrder.order.orderId]);
+  assert.equal(expiredOrderStatus.rows[0].payment_status, 'expired');
   const replacement = await store.createCartOrder({
     customer, items: [{ inventoryCode: expiryCode, purchaseType: 'original' }], clientRequestId: 'replacement-request-id'
   });
   assert.equal(replacement.success, true, 'a new purchaser may reserve an artwork after expiry');
-  const lateCapture = await store.updateOrderPaymentStatus(expiryOrder.order.orderId, {
-    paymentStatus: 'confirmed', razorpayPaymentId: 'pay_late_test'
-  });
-  assert.equal(lateCapture.success, false, 'a late capture cannot sell an artwork held by the replacement order');
-  assert.equal(lateCapture.statusCode, 400);
+  const latePayment = {
+    paymentStatus: 'confirmed', razorpayPaymentId: 'pay_late_test',
+    eventId: 'evt_late_test', eventType: 'payment.captured'
+  };
+  const lateCapture = await store.updateOrderPaymentStatus(expiryOrder.order.orderId, latePayment);
+  assert.equal(lateCapture.success, true, 'a verified late capture is durably accepted for reconciliation');
+  assert.equal(lateCapture.requiresRefund, true);
+  assert.equal(lateCapture.order.paymentStatus, 'refund_required');
+  assert.equal(lateCapture.order.reconciliationReason, 'capture_after_expired');
+  assert.equal(lateCapture.order.razorpayPaymentId, 'pay_late_test');
+  assert.deepEqual(lateCapture.order.capturedPaymentIds, ['pay_late_test']);
+  assert.ok(lateCapture.order.capturedAt, 'the provider-confirmed capture timestamp is retained');
+  assert.ok(lateCapture.order.refundRequiredAt, 'the reconciliation timestamp is retained');
+  const lateReplay = await store.updateOrderPaymentStatus(expiryOrder.order.orderId, latePayment);
+  assert.equal(lateReplay.success, true);
+  assert.equal(lateReplay.duplicate, true, 'replaying the verified late capture is idempotent');
+  assert.equal(lateReplay.order.paymentStatus, 'refund_required');
+  const lateEventCount = await scopedPool.query(
+    'SELECT count(*)::int AS count FROM payment_events WHERE event_id=$1', ['evt_late_test']);
+  assert.equal(lateEventCount.rows[0].count, 1, 'late capture replay records one payment event');
+  const persistedLateOrder = await scopedPool.query(
+    'SELECT payment_status, razorpay_payment_id, order_data FROM orders WHERE order_id=$1',
+    [expiryOrder.order.orderId]);
+  assert.equal(persistedLateOrder.rows[0].payment_status, 'refund_required');
+  assert.equal(persistedLateOrder.rows[0].razorpay_payment_id, 'pay_late_test');
+  assert.deepEqual(persistedLateOrder.rows[0].order_data.capturedPaymentIds, ['pay_late_test']);
+  assert.ok(persistedLateOrder.rows[0].order_data.capturedAt);
+  assert.ok(persistedLateOrder.rows[0].order_data.refundRequiredAt);
   const protectedReplacement = await store.getArtworkInventory(expiryCode);
+  assert.equal(protectedReplacement.status, 'Reserved',
+    'the late capture cannot consume or release the replacement buyer artwork');
+  assert.equal(protectedReplacement.reservationType, 'checkout_hold');
   assert.equal(protectedReplacement.reservedOrderId, replacement.order.orderId,
     'the late capture cannot release or steal the replacement reservation');
+  assert.equal(protectedReplacement.originalQuantity, 0);
   console.log('PostgreSQL multi-connection concurrency and expiry tests passed.');
 } finally {
   if (scopedPool) await scopedPool.end();

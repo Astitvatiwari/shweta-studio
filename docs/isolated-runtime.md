@@ -3,7 +3,7 @@
 This is an undeployed candidate. Do not apply render.yaml (paid resources).
 
 Build: `docker build -t shweta-runtime .`. The image uses Node 24.22.1,
-Debian bookworm and libpq 18.6. It compiles the locked native addon, checks
+Debian bookworm and libpq 18.7. It compiles the locked native addon, checks
 Pool/Client loading and linkage, and runs as `node`. CMD starts the API;
 it never migrates. PORT is supplied by the host. /healthz remains liveness;
 fixture identity and privilege verification precede listening. SIGTERM drains
