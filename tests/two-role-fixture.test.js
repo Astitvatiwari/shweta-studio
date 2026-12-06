@@ -100,7 +100,7 @@ try {
     const name='shweta-runtime-check-'+process.pid, file='/tmp/shweta-runtime-'+process.pid+'.env';
     const dockerEnv={...env,DATABASE_PROVIDER:'neon',DATABASE_DRIVER:'pg-native',PORT:'3099',SSL_CERT_FILE:'/run/ci/ca-bundle.crt'};
     const url=new URL(roleUrl(app));url.hostname='phase6-main.neon.tech';url.searchParams.set('channel_binding','require');dockerEnv.STAGING_TEST_DATABASE_URL=url.toString();dockerEnv.STAGING_TEST_DATABASE_HOST=url.hostname;
-    const keys=Object.keys(dockerEnv).filter(k=>k.startsWith('STAGING_TEST_')||k.startsWith('SHWETA_')||k.startsWith('RAZORPAY_')||['NODE_ENV','STORAGE_BACKEND','DATABASE_PROVIDER','DATABASE_DRIVER','PORT','SSL_CERT_FILE'].includes(k));
+    const keys=Object.keys(dockerEnv).filter(k=>k.startsWith('STAGING_TEST_')||k.startsWith('SHWETA_')||k.startsWith('RAZORPAY_')||['NODE_ENV','RENDER','RENDER_SERVICE_NAME','STORAGE_BACKEND','DATABASE_PROVIDER','DATABASE_DRIVER','PORT','SSL_CERT_FILE'].includes(k));
     writeFileSync(file,keys.map(k=>`${k}=${dockerEnv[k]}`).join('\n'),{mode:0o600});
     const docker=(...args)=>{const r=spawnSync('docker',args,{encoding:'utf8',timeout:60000});assert.equal(r.status,0,r.stderr);return r.stdout.trim();};
     const failed=spawnSync('docker',['run','--rm','--network','host','--add-host','phase6-main.neon.tech:127.0.0.1','--env-file',file,'--env','STAGING_TEST_DATABASE_IDENTITY=00000000000000000000000000000000','-v',`${process.env.RUNTIME_CERT_DIR}/ca-bundle.crt:/run/ci/ca-bundle.crt:ro`,process.env.RUNTIME_IMAGE],{encoding:'utf8',timeout:30000});
