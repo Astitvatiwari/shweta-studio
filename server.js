@@ -12,6 +12,7 @@ import {
 import { safeAdminKeyMatch, safeClientError, verifyNetlifyProxySignature } from './security/request-security.js';
 import { recordPaymentFailure } from './payments/payment-failure-webhook.js';
 import { assertProductionCheckoutConfiguration, createRazorpayGatewayOrder, getRazorpayFailureLogFields, resolveRazorpayOrderFailure, verifyRazorpayCapturedPayment } from './payments/razorpay-gateway.js';
+import { isStagingSmokeRoute } from './security/staging-smoke-routes.js';
 import { publicOrder, publicOrderStatus } from './api/public-order.js';
 import {
   getSanitizedInventory,
@@ -361,6 +362,14 @@ async function handleRequest(req, res) {
   const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = reqUrl.pathname;
   const clientIp = req.socket.remoteAddress || '127.0.0.1';
+
+  // The dedicated infrastructure fixture accepts only its read and quote operations.
+  // Apply this even to direct requests and to webhooks that normally bypass proxy authentication.
+  if (stagingTestFixtureConfig.infrastructureOnly &&
+      (pathname === '/api' || pathname.startsWith('/api/')) &&
+      !isStagingSmokeRoute(req.method, pathname)) {
+    return sendJson(res, 404, { success: false, error: 'Endpoint is unavailable in the staging infrastructure fixture.' });
+  }
 
   const origin = req.headers.origin;
   if (origin && !allowedOrigins().has(origin)) {

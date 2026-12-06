@@ -1,16 +1,20 @@
-# Staging site only. In Netlify, set this as the site's configuration file.
-# Keep netlify.toml unchanged for production.
-
+# Template for scripts/build-staging.js. The root Netlify site uses its own config.
 [build]
-  command = "npm run build"
-  publish = "."
+  publish = "public"
+  edge_functions = "edge-functions"
 
-[build.environment]
-  STORAGE_BACKEND = "catalog"
+[[edge_functions]]
+  path = "/api"
+  function = "staging-api-guard"
+
+[[edge_functions]]
+  path = "/api/*"
+  function = "staging-api-guard"
 
 [[headers]]
   for = "/*"
   [headers.values]
+    X-Robots-Tag = "noindex, nofollow"
     Strict-Transport-Security = "max-age=31536000; includeSubDomains"
     X-Content-Type-Options = "nosniff"
     X-Frame-Options = "SAMEORIGIN"
@@ -21,56 +25,68 @@
 # Do not publish server-side data or source files from this static site.
 [[redirects]]
   from = "/data/*"
-  to = "/index.html"
+  to = "/404.html"
   status = 404
   force = true
 
 [[redirects]]
   from = "/db/*"
-  to = "/index.html"
+  to = "/404.html"
   status = 404
   force = true
 
 [[redirects]]
   from = "/tests/*"
-  to = "/index.html"
+  to = "/404.html"
   status = 404
   force = true
 
 [[redirects]]
   from = "/docs/*"
-  to = "/index.html"
+  to = "/404.html"
   status = 404
   force = true
 
 [[redirects]]
   from = "/.env*"
-  to = "/index.html"
+  to = "/404.html"
   status = 404
   force = true
 
 [[redirects]]
   from = "/render.yaml"
-  to = "/index.html"
+  to = "/404.html"
   status = 404
   force = true
 
 [[redirects]]
   from = "/server.js"
-  to = "/index.html"
+  to = "/404.html"
   status = 404
   force = true
 
 [[redirects]]
   from = "/compile.js"
-  to = "/index.html"
+  to = "/404.html"
   status = 404
   force = true
 
-# Intentionally points only to the staging Render service.
 [[redirects]]
-  from = "/api/*"
-  to = "https://shweta-studio-staging-api.onrender.com/api/:splat"
+  from = "/api/inventory"
+  to = "__STAGING_API_ORIGIN__/api/inventory"
   status = 200
   force = true
   signed = "NETLIFY_PROXY_SIGNING_SECRET"
+
+[[redirects]]
+  from = "/api/checkout/quote"
+  to = "__STAGING_API_ORIGIN__/api/checkout/quote"
+  status = 200
+  force = true
+  signed = "NETLIFY_PROXY_SIGNING_SECRET"
+
+[[redirects]]
+  from = "/api/*"
+  to = "/404.html"
+  status = 404
+  force = true

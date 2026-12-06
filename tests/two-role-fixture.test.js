@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import pg from 'pg';
+import { STAGING_CHECKOUT_FIXTURE_RENDER_SERVICE_NAME } from '../security/deployment-environment.js';
+import { verifyStagingSmokeHttp } from './staging-smoke-http.js';
 import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { writeFileSync, unlinkSync } from 'node:fs';
@@ -36,7 +38,7 @@ let provision, appPool, migrationPool, createdDb=false;
 const createdRoles=[];
 const native = process.env.PG_NATIVE_ADAPTER_CI === 'true';
 const roleUrl = role => { const url=new URL(u);url.pathname='/'+db;url.username=role;url.password=pw;if(native){url.hostname='phase6-main.neon.tech';url.searchParams.set('channel_binding','require');}return url.toString(); };
-const env={...process.env,NODE_ENV:'production',RENDER:'true',RENDER_SERVICE_NAME:'shweta-studio-staging-api',STORAGE_BACKEND:'postgres',SHWETA_RUNTIME_MODE:'staging-fixture',SHWETA_STAGING_TEST_FIXTURE:'enabled',STAGING_TEST_ROLE_MODE:'separate',STAGING_TEST_DATABASE_URL:roleUrl(app),STAGING_TEST_DATABASE_HOST:native?'phase6-main.neon.tech':u.hostname,STAGING_TEST_DATABASE_NAME:db,STAGING_TEST_DATABASE_USER:app,STAGING_TEST_MIGRATION_USER:mig,STAGING_TEST_DATABASE_IDENTITY:marker,STAGING_TEST_NETLIFY_SITE_URL:'https://fixture-only.netlify.app',STAGING_TEST_NETLIFY_PROXY_SIGNING_SECRET:randomBytes(32).toString('hex'),RAZORPAY_KEY_ID:'rzp_test_fixture',RAZORPAY_KEY_SECRET:'synthetic-only',RAZORPAY_WEBHOOK_SECRET:'synthetic-only'};
+const env={...process.env,NODE_ENV:'production',RENDER:'true',RENDER_SERVICE_NAME:STAGING_CHECKOUT_FIXTURE_RENDER_SERVICE_NAME,STORAGE_BACKEND:'postgres',SHWETA_RUNTIME_MODE:'staging-fixture',SHWETA_STAGING_TEST_FIXTURE:'enabled',STAGING_TEST_ROLE_MODE:'separate',STAGING_TEST_DATABASE_URL:roleUrl(app),STAGING_TEST_DATABASE_HOST:native?'phase6-main.neon.tech':u.hostname,STAGING_TEST_DATABASE_NAME:db,STAGING_TEST_DATABASE_USER:app,STAGING_TEST_MIGRATION_USER:mig,STAGING_TEST_DATABASE_IDENTITY:marker,STAGING_TEST_NETLIFY_SITE_URL:'https://fixture-only.netlify.app',STAGING_TEST_NETLIFY_PROXY_SIGNING_SECRET:randomBytes(32).toString('hex'),RAZORPAY_KEY_ID:'rzp_test_fixture',RAZORPAY_KEY_SECRET:'synthetic-only',RAZORPAY_WEBHOOK_SECRET:'synthetic-only'};
 for(const k of ['DATABASE_URL','MIGRATION_DATABASE_URL','STAGING_TEST_MIGRATION_URL','NETLIFY_SITE_URL','NETLIFY_PROXY_SIGNING_SECRET','STOREFRONT_ORIGINS']) delete env[k];
 const migrationEnv={...env,STAGING_TEST_MIGRATION_URL:roleUrl(mig)};
 const run = (script,e=env) => spawnSync(process.execPath,[script],{env:e,encoding:'utf8',timeout:30000});
@@ -109,6 +111,7 @@ try {
     try {
       docker('run','-d','--name',name,'--network','host','--add-host','phase6-main.neon.tech:127.0.0.1','--env-file',file,'-v',`${process.env.RUNTIME_CERT_DIR}/ca-bundle.crt:/run/ci/ca-bundle.crt:ro`,process.env.RUNTIME_IMAGE);
       let ready=false;for(let i=0;i<30;i++){try{ready=(await fetch('http://127.0.0.1:3099/healthz')).status===200;}catch{}if(ready)break;await new Promise(r=>setTimeout(r,1000));}assert.ok(ready,'actual runtime health after identity verification');
+      await verifyStagingSmokeHttp('http://127.0.0.1:3099', dockerEnv);
       assert.notEqual(docker('exec',name,'id','-u'),'0');
       console.log(`Runtime startup ${Date.now()-start} ms; image bytes ${docker('image','inspect','--format','{{.Size}}',process.env.RUNTIME_IMAGE)}`);
       console.log(docker('exec',name,'sh','-c',"grep VmRSS /proc/1/status"));

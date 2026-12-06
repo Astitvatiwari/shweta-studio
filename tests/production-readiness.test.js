@@ -73,6 +73,7 @@ for (const invalid of [
   /Deployment environment configuration is invalid/);
 
 assert.deepEqual([...VERIFIED_STAGING_SERVICE_NAMES].sort(), [
+  'shweta-studio-checkout-fixture-api',
   'shweta-studio-integration-api', 'shweta-studio-staging-api',
   'shweta-studio-staging-verification'
 ].sort());
@@ -133,7 +134,7 @@ assert.match(productionBlueprint, /final reviewed and approved commit/);
 assert.doesNotMatch(productionBlueprint, /PGSSLMODE|MIGRATION_DATABASE_URL|onrender\.com|domains:|shweta-studio-staging-api|integration-api/);
 const stagingTarget = 'https://shweta-studio-staging-api.onrender.com/api/:splat';
 assert.ok(read('netlify.toml').includes(stagingTarget));
-assert.ok(read('netlify.staging.toml').includes(stagingTarget));
+assert.ok(!read('netlify.staging.toml').includes(stagingTarget));
 const stagingBlueprint = read('render.yaml');
 assert.match(stagingBlueprint, /name: shweta-studio-api/);
 const declaredStagingIdentity = stagingBlueprint.match(/^\s+name:\s*([A-Za-z0-9_-]+)\s*$/m)?.[1];

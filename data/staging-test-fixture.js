@@ -1,3 +1,5 @@
+import { STAGING_CHECKOUT_FIXTURE_RENDER_SERVICE_NAME } from '../security/deployment-environment.js';
+
 /**
  * Synthetic checkout data for a separately configured staging test backend.
  * This module is server-only and is intentionally not imported by artworks.js
@@ -50,6 +52,10 @@ function parseDatabaseUrl(value) {
 export function resolveStagingTestFixtureConfig(env = process.env, { purpose = 'runtime' } = {}) {
   const modeRequested = env.SHWETA_RUNTIME_MODE === 'staging-fixture';
   const fixtureRequested = env.SHWETA_STAGING_TEST_FIXTURE === 'enabled';
+  const infrastructureOnly = env.RENDER_SERVICE_NAME?.trim() === STAGING_CHECKOUT_FIXTURE_RENDER_SERVICE_NAME;
+  if (infrastructureOnly && (env.RENDER !== 'true' || !modeRequested || !fixtureRequested)) {
+    fail('the checkout fixture Render service requires both explicit staging-fixture gates.');
+  }
   if (!modeRequested && !fixtureRequested) return Object.freeze({ enabled: false });
 
   if (!modeRequested || !fixtureRequested) fail('both explicit staging-fixture gates are required.');
@@ -134,7 +140,7 @@ export function resolveStagingTestFixtureConfig(env = process.env, { purpose = '
     }
   }
   return Object.freeze({
-    twoRole, purpose, migrationUser: env.STAGING_TEST_MIGRATION_USER,
+    infrastructureOnly, twoRole, purpose, migrationUser: env.STAGING_TEST_MIGRATION_USER,
     applicationUser: databaseUser,
     enabled: true,
     databaseUrl: env.STAGING_TEST_DATABASE_URL,

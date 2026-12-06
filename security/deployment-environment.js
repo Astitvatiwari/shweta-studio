@@ -1,8 +1,10 @@
 export const PRODUCTION_RENDER_SERVICE_NAME = 'shweta-studio-production-api';
+export const STAGING_CHECKOUT_FIXTURE_RENDER_SERVICE_NAME = 'shweta-studio-checkout-fixture-api';
 export const VERIFIED_STAGING_SERVICE_NAMES = Object.freeze([
   'shweta-studio-integration-api',
   'shweta-studio-staging-api',
-  'shweta-studio-staging-verification'
+  'shweta-studio-staging-verification',
+  STAGING_CHECKOUT_FIXTURE_RENDER_SERVICE_NAME
 ]);
 const stagingNames = new Set(VERIFIED_STAGING_SERVICE_NAMES);
 function invalid(reason) {

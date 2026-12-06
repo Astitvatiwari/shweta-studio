@@ -2,6 +2,7 @@
   "type": "module",
   "scripts": {
     "build": "node compile.js",
+    "build:staging": "node scripts/build-staging.js",
     "start": "node server.js",
     "test": "node tests/verify-inventory-system.js",
     "db:migrate": "node scripts/db-migrate.js",
