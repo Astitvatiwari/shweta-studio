@@ -57,3 +57,39 @@ Next approval: exact new Free Render service and empty Neon project, reviewed
 provisioning SQL, separate credentials and spend controls. Then database-only
 TLS/identity/permissions/startup checks; Test Mode checkout requires its own
 approval. No real payment or deployment is authorized by this document.
+
+## Dedicated infrastructure smoke fixture
+
+Use the reserved staging identity `shweta-studio-checkout-fixture-api`.
+This identity requires both fixture gates and serves only signed
+`GET /api/inventory` and `POST /api/checkout/quote`, plus `GET /healthz`.
+The API rejects all other API paths and methods, including direct payment
+webhooks. This service identity is for infrastructure checks only.
+
+Build the staging deployment workspace with `npm run build:staging -- <new-directory>`
+after setting `STAGING_API_ORIGIN` to the exact verified dedicated Render HTTPS
+origin. The workspace contains its own `netlify.toml`, an Edge Function that
+enforces the method and path policy before signed redirects, and a four-file
+`public/` directory. Require Netlify visitor access controls for approved
+testers across all deploy contexts before publication. Deploy only from this
+workspace to the new staging site ID. The root Netlify configuration is for
+the existing site.
+
+After separate provisioning authorization, use
+`db/staging-checkout-provisioning.sql` with psql on the new empty project.
+The provisioner supplies the expected hostname, provisioner role name, two
+distinct client-generated SCRAM verifiers and the marker through the script's
+documented environment names. Use the direct Neon endpoint and enforce
+libpq system trust, hostname verification and required channel binding.
+Provisioning creates the database first and configures roles, schema
+privileges and the marker in a transaction. If that transaction fails,
+investigate the newly created database before any retry because database
+creation itself is outside the transaction. Use the separate migration runner
+for the initializer and migrations described above. Neither operational
+credential belongs in the repository or image. Never pass the migration
+credential to the API.
+
+`npm run test:staging-provisioning` rehearses the actual SQL on a disposable
+loopback PostgreSQL peer. Hosted validation must independently prove Neon
+role transfer permissions, certificate trust, exact database identity and
+that the operational roles cannot access unrelated databases.

@@ -1,0 +1,140 @@
+-- Staging-only psql script. Run separately from API startup, after approval.
+-- Connect to the new project's existing maintenance database with the provisioner.
+-- Set libpq to verify-full, system CA trust and required channel binding on Neon.
+-- The two SCRAM variables are precomputed SCRAM-SHA-256 verifiers, not passwords.
+-- Handle verifiers and the marker as secrets. Never enable SQL/statement echo.
+\set ON_ERROR_STOP on
+\set VERBOSITY terse
+\set expected_host ''
+\set expected_provisioner ''
+\set migration_verifier ''
+\set application_verifier ''
+\set fixture_marker ''
+\getenv expected_host STAGING_PROVISION_HOST
+\getenv expected_provisioner STAGING_PROVISION_USER
+\getenv migration_verifier STAGING_PROVISION_MIGRATION_SCRAM
+\getenv application_verifier STAGING_PROVISION_APPLICATION_SCRAM
+\getenv fixture_marker STAGING_TEST_DATABASE_IDENTITY
+
+-- 1. Refuse an existing target or wrong connection before creating the database.
+SELECT (:'HOST' = :'expected_host' AND :'expected_host' <> ''
+  AND current_user = :'expected_provisioner'
+  AND current_user NOT IN ('shweta_checkout_fixture_app', 'shweta_checkout_fixture_migration')
+  AND current_database() <> 'shweta_studio_checkout_test'
+  AND EXISTS (SELECT 1 FROM pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl)
+  AND NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'shweta_studio_checkout_test')
+  AND NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname IN ('shweta_checkout_fixture_app', 'shweta_checkout_fixture_migration'))
+  AND :'fixture_marker' ~ '^[A-Za-z0-9_-]{32,128}$'
+  AND :'application_verifier' <> :'migration_verifier'
+  AND :'application_verifier' ~ '^SCRAM-SHA-256\$[1-9][0-9]*:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$'
+  AND :'migration_verifier' ~ '^SCRAM-SHA-256\$[1-9][0-9]*:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$'
+) AS approved_target \gset
+\if :approved_target
+\else
+DO $$ BEGIN RAISE EXCEPTION 'Staging provisioning preflight rejected the connection or inputs'; END $$;
+\endif
+
+CREATE DATABASE shweta_studio_checkout_test TEMPLATE template0;
+
+-- 2. Create and configure both SQL-managed logins without provider role memberships.
+\connect -reuse-previous=on shweta_studio_checkout_test
+SELECT (:'HOST' = :'expected_host'
+  AND current_database() = 'shweta_studio_checkout_test'
+  AND current_user = :'expected_provisioner'
+  AND EXISTS (SELECT 1 FROM pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl)
+  AND EXISTS (SELECT 1 FROM pg_database WHERE datname = current_database() AND datdba = current_user::regrole)
+) AS approved_connection \gset
+\if :approved_connection
+\else
+DO $$ BEGIN RAISE EXCEPTION 'Staging provisioning refused the database connection'; END $$;
+\endif
+
+BEGIN;
+CREATE ROLE shweta_checkout_fixture_migration LOGIN NOINHERIT NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD :'migration_verifier';
+CREATE ROLE shweta_checkout_fixture_app LOGIN NOINHERIT NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD :'application_verifier';
+\unset migration_verifier
+\unset application_verifier
+
+-- 3. Scope privileges and ownership to this database.
+REVOKE ALL ON DATABASE shweta_studio_checkout_test FROM PUBLIC;
+GRANT CONNECT ON DATABASE shweta_studio_checkout_test
+  TO shweta_checkout_fixture_migration, shweta_checkout_fixture_app;
+ALTER ROLE shweta_checkout_fixture_migration IN DATABASE shweta_studio_checkout_test SET search_path TO public;
+ALTER ROLE shweta_checkout_fixture_app IN DATABASE shweta_studio_checkout_test SET search_path TO public;
+
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+-- PostgreSQL requires the new schema owner to have CREATE on the database.
+-- These temporary privileges exist only within this transaction.
+GRANT CREATE ON DATABASE shweta_studio_checkout_test TO shweta_checkout_fixture_migration;
+GRANT shweta_checkout_fixture_migration TO :"USER" WITH INHERIT FALSE, SET TRUE;
+ALTER SCHEMA public OWNER TO shweta_checkout_fixture_migration;
+REVOKE CREATE ON DATABASE shweta_studio_checkout_test FROM shweta_checkout_fixture_migration;
+SET ROLE shweta_checkout_fixture_migration;
+GRANT USAGE ON SCHEMA public TO shweta_checkout_fixture_app;
+ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES REVOKE USAGE ON TYPES FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE ON TABLES TO shweta_checkout_fixture_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO shweta_checkout_fixture_app;
+RESET ROLE;
+-- Remove the temporary SET grant. A nonsuperuser creator can retain PostgreSQL's
+-- bootstrap-granted ADMIN-only record; it confers no privileges on either login.
+REVOKE shweta_checkout_fixture_migration FROM :"USER";
+
+-- 4. Install the immutable identity marker under the provisioning identity.
+CREATE SCHEMA shweta_fixture_meta;
+REVOKE ALL ON SCHEMA shweta_fixture_meta FROM PUBLIC;
+CREATE TABLE shweta_fixture_meta.database_identity (
+  identity_key text PRIMARY KEY,
+  identity_value text NOT NULL,
+  initialized_at timestamptz NOT NULL DEFAULT now()
+);
+REVOKE ALL ON shweta_fixture_meta.database_identity FROM PUBLIC;
+INSERT INTO shweta_fixture_meta.database_identity (identity_key, identity_value)
+  VALUES ('checkout_fixture_database', :'fixture_marker');
+\unset fixture_marker
+GRANT USAGE ON SCHEMA shweta_fixture_meta TO shweta_checkout_fixture_migration, shweta_checkout_fixture_app;
+GRANT SELECT ON shweta_fixture_meta.database_identity TO shweta_checkout_fixture_migration, shweta_checkout_fixture_app;
+
+-- 5. Reject elevated memberships and effective write/DDL privileges before commit.
+DO $verify$
+DECLARE
+  application constant name := 'shweta_checkout_fixture_app';
+  migration constant name := 'shweta_checkout_fixture_migration';
+  role_name name;
+BEGIN
+  IF (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public') <> migration
+     OR EXISTS (
+       SELECT 1 FROM pg_auth_members
+       WHERE member IN (application::regrole, migration::regrole)
+          OR (roleid IN (application::regrole, migration::regrole) AND NOT (
+            member = current_user::regrole AND admin_option AND NOT inherit_option AND NOT set_option
+          ))
+     ) THEN
+    RAISE EXCEPTION 'Unexpected staging schema ownership or role membership';
+  END IF;
+
+  FOREACH role_name IN ARRAY ARRAY[application, migration] LOOP
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name AND
+         (NOT rolcanlogin OR rolinherit OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls))
+       OR NOT has_database_privilege(role_name, current_database(), 'CONNECT')
+       OR has_database_privilege(role_name, current_database(), 'CREATE,TEMP')
+       OR has_schema_privilege(role_name, 'shweta_fixture_meta', 'CREATE')
+       OR NOT has_table_privilege(role_name, 'shweta_fixture_meta.database_identity', 'SELECT')
+       OR has_table_privilege(role_name, 'shweta_fixture_meta.database_identity',
+          'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES') THEN
+      RAISE EXCEPTION 'Unexpected effective staging role privileges';
+    END IF;
+  END LOOP;
+
+  IF NOT has_schema_privilege(application, 'public', 'USAGE')
+     OR has_schema_privilege(application, 'public', 'CREATE') THEN
+    RAISE EXCEPTION 'Unexpected staging application schema privileges';
+  END IF;
+END
+$verify$;
+COMMIT;
+
+-- 6. Separately from this script: run scripts/initialize-staging-test-db.js and
+-- npm run db:migrate with the migration login, then remove its credential.

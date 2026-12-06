@@ -269,6 +269,11 @@ CI=true PGSSLMODE=require NODE_EXTRA_CA_CERTS="$WORK_DIR/ca.crt" \
   TEST_DATABASE_URL="$ADMIN_HOST_URL" RUNTIME_IMAGE="$RUNTIME_IMAGE" RUNTIME_CERT_DIR="$WORK_DIR" \
   node tests/two-role-fixture.test.js
 
+echo "Rehearsing standalone staging provisioning SQL against the disposable PostgreSQL peer."
+CI=true PGSSLMODE=require NODE_EXTRA_CA_CERTS="$WORK_DIR/ca.crt" \
+  TEST_DATABASE_URL="$ADMIN_HOST_URL" STAGING_PROVISION_TEST_CA_FILE="$WORK_DIR/ca.crt" \
+  npm run test:staging-provisioning
+
 echo "Running Chromium browser verification."
 CI=true NODE_ENV=test ALLOW_DEMO_CHECKOUT=true \
   DATA_DIR="${DATA_DIR:-$WORK_DIR/browser-data}" \
