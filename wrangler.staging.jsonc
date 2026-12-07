@@ -1,0 +1,20 @@
+{
+  "name": "shweta-studio-checkout-fixture",
+  "main": "staging/worker/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./staging/site",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api", "/api/*"],
+    "not_found_handling": "404-page"
+  },
+  "vars": {
+    "STAGING_API_ORIGIN": "https://shweta-studio-checkout-fixture-api.onrender.com",
+    "STAGING_WORKER_AUDIENCE": "shweta-studio-checkout-fixture"
+  },
+  "secrets": {
+    "required": ["STAGING_WORKER_SIGNING_SECRET"]
+  }
+}

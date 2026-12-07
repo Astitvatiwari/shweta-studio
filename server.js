@@ -12,6 +12,8 @@ import {
 import { safeAdminKeyMatch, safeClientError, verifyNetlifyProxySignature } from './security/request-security.js';
 import { recordPaymentFailure } from './payments/payment-failure-webhook.js';
 import { assertProductionCheckoutConfiguration, createRazorpayGatewayOrder, getRazorpayFailureLogFields, resolveRazorpayOrderFailure, verifyRazorpayCapturedPayment } from './payments/razorpay-gateway.js';
+import { verifyStagingWorkerRequest } from './security/staging-worker-verifier.js';
+import { isWorkerJson, WORKER_MAX_BODY_BYTES } from './security/staging-worker-contract.js';
 import { isStagingSmokeRoute } from './security/staging-smoke-routes.js';
 import { publicOrder, publicOrderStatus } from './api/public-order.js';
 import {
@@ -79,6 +81,37 @@ function checkRateLimit(ip) {
   }
 
   return true;
+}
+
+function readSignedBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let bytes = 0;
+    req.on('data', chunk => {
+      bytes += chunk.length;
+      if (bytes > WORKER_MAX_BODY_BYTES) {
+        chunks.length = 0;
+        reject(safeClientError('Request body too large.', 413));
+      } else {
+        chunks.push(chunk);
+      }
+    });
+    req.on('end', () => {
+      if (bytes <= WORKER_MAX_BODY_BYTES) resolve(Buffer.concat(chunks, bytes));
+    });
+    req.on('error', reject);
+    req.on('aborted', () => reject(safeClientError('Request body interrupted.')));
+  });
+}
+
+async function parseSignedJson(bytes) {
+  try {
+    const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  } catch {
+    // Use the same safe error for malformed UTF-8 and invalid JSON.
+  }
+  throw safeClientError('Malformed JSON payload.');
 }
 
 function parseJsonBody(req) {
@@ -351,23 +384,24 @@ function serveStatic(req, res, pathname) {
 
 async function handleRequest(req, res) {
   applySecurityHeaders(req, res);
-  // Handle CORS Preflight
-  if (req.method === 'OPTIONS') {
+  const fixtureUrl = stagingTestFixtureConfig.infrastructureOnly ? new URL(req.url, 'http://localhost') : undefined;
+  const workerApi = fixtureUrl && (fixtureUrl.pathname === '/api' || fixtureUrl.pathname.startsWith('/api/'));
+
+  // Handle CORS preflight for the legacy and production routes.
+  if (req.method === 'OPTIONS' && !workerApi) {
     const origin = req.headers.origin;
     if (origin && !allowedOrigins().has(origin)) return sendJson(res, 403, { success: false, error: 'Origin is not allowed.' });
     res.writeHead(204);
     return res.end();
   }
 
-  const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const reqUrl = fixtureUrl ?? new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
   const pathname = reqUrl.pathname;
   const clientIp = req.socket.remoteAddress || '127.0.0.1';
 
   // The dedicated infrastructure fixture accepts only its read and quote operations.
   // Apply this even to direct requests and to webhooks that normally bypass proxy authentication.
-  if (stagingTestFixtureConfig.infrastructureOnly &&
-      (pathname === '/api' || pathname.startsWith('/api/')) &&
-      !isStagingSmokeRoute(req.method, pathname)) {
+  if (workerApi && !isStagingSmokeRoute(req.method, pathname)) {
     return sendJson(res, 404, { success: false, error: 'Endpoint is unavailable in the staging infrastructure fixture.' });
   }
 
@@ -377,7 +411,20 @@ async function handleRequest(req, res) {
   }
 
   const isPaymentWebhook = req.method === 'POST' && pathname === '/api/payment/webhook';
-  if (process.env.NODE_ENV === 'production' && pathname.startsWith('/api/') && !isPaymentWebhook) {
+  let signedBody;
+  if (workerApi) {
+    if (req.url !== pathname) return sendJson(res, 400, { success: false, error: 'Unexpected request target.' });
+    const contentType = req.headers['content-type'];
+    if (req.headers['content-encoding'] || (req.method === 'POST' ? !isWorkerJson(contentType) : contentType !== undefined)) {
+      return sendJson(res, 415, { success: false, error: 'Unsupported content type or encoding.' });
+    }
+    signedBody = await readSignedBody(req);
+    if (req.method === 'GET' && signedBody.length) return sendJson(res, 400, { success: false, error: 'Unexpected GET body.' });
+    if (!verifyStagingWorkerRequest({
+      headers: req.headers, method: req.method, pathname, body: signedBody,
+      secret: stagingTestFixtureConfig.workerSecret, audience: stagingTestFixtureConfig.workerAudience
+    })) return sendJson(res, 403, { success: false, error: 'Request could not be authenticated.' });
+  } else if (process.env.NODE_ENV === 'production' && pathname.startsWith('/api/') && !isPaymentWebhook) {
     const proxySecret = stagingTestFixtureConfig.enabled
       ? stagingTestFixtureConfig.proxySecret
       : process.env.NETLIFY_PROXY_SIGNING_SECRET;
@@ -528,7 +575,7 @@ async function handleRequest(req, res) {
   // 5. POST /api/checkout/quote - Authoritative Cart Quotation
   if (req.method === 'POST' && pathname === '/api/checkout/quote') {
     try {
-      const body = await parseJsonBody(req);
+      const body = signedBody === undefined ? await parseJsonBody(req) : await parseSignedJson(signedBody);
       if (body.country !== undefined && (typeof body.country !== 'string' || body.country.length > 60)) {
         return sendJson(res, 400, { success: false, error: 'Country must be a string of at most 60 characters.' });
       }

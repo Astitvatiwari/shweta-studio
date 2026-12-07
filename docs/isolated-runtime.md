@@ -66,14 +66,47 @@ This identity requires both fixture gates and serves only signed
 The API rejects all other API paths and methods, including direct payment
 webhooks. This service identity is for infrastructure checks only.
 
-Build the staging deployment workspace with `npm run build:staging -- <new-directory>`
-after setting `STAGING_API_ORIGIN` to the exact verified dedicated Render HTTPS
-origin. The workspace contains its own `netlify.toml`, an Edge Function that
-enforces the method and path policy before signed redirects, and a four-file
-`public/` directory. Require Netlify visitor access controls for approved
-testers across all deploy contexts before publication. Deploy only from this
-workspace to the new staging site ID. The root Netlify configuration is for
-the existing site.
+One Cloudflare Worker, `shweta-studio-checkout-fixture`, serves the four
+existing smoke-site files through Workers Static Assets. The dedicated
+`wrangler.staging.jsonc` configuration binds `ASSETS`, uses a real 404 page,
+and runs the Worker before routing `/api` and `/api/*`. Legacy staging
+configuration and its tests remain for existing Netlify deployments.
+
+The Worker proxies only `GET /api/inventory` and `POST /api/checkout/quote`,
+without query strings, to the fixed candidate Render HTTPS origin. It
+rejects other API methods and routes with 404. Quotation accepts a JSON
+object up to 50,000 bytes. Inventory uses an empty request body. The proxy
+rebuilds outbound headers, refuses redirects, and returns a small public
+response with no-store caching and no upstream error details. Render
+independently applies the same route restrictions and verifies the signature
+before using the raw signed bytes to parse JSON.
+
+The signature is lowercase hex HMAC-SHA256 over the UTF-8 JSON serialization
+of the ordered array
+`["shweta-staging-worker-v1", timestamp, method, pathname, audience, bodyHash]`.
+Each element is a string. The timestamp is canonical Unix seconds, the
+method and pathname are exact, and the body hash is lowercase hex SHA-256 of
+the forwarded bytes, including the empty body for GET. Headers are
+`X-Shweta-Worker-Timestamp`, `X-Shweta-Worker-Audience` and
+`X-Shweta-Worker-Signature`. Render uses constant-time digest comparison and
+allows 60 seconds of clock skew in either direction. A correctly signed
+request can be replayed inside that window. The two operations create no
+orders or payments. State-changing operations require a separately reviewed
+anti-replay design.
+
+| Target | Configuration |
+|---|---|
+| Worker variables | `STAGING_API_ORIGIN` is the exact verified Render origin. `STAGING_WORKER_AUDIENCE` is `shweta-studio-checkout-fixture`. |
+| Worker secret | `STAGING_WORKER_SIGNING_SECRET` |
+| Render variables and secret | `STAGING_TEST_CLOUDFLARE_WORKER_AUDIENCE` is the same audience. `STAGING_TEST_CLOUDFLARE_PROXY_SIGNING_SECRET` holds the same secret. |
+
+Only the dedicated Render fixture identity uses this Worker contract. It
+requires both staging gates, separate database logins and the expected
+database identity. Hosted connections require the native Neon driver with
+TLS and channel binding. No Razorpay credentials are needed by this fixture.
+Legacy service and production authentication continue to use their existing
+configuration. Phase 4C must supply the shared secret through the provider
+secret stores, outside repository files, assets, build output and logs.
 
 After separate provisioning authorization, use
 `db/staging-checkout-provisioning.sql` with psql on the new empty project.
@@ -139,34 +172,33 @@ review covering every affected provider and project role and separate approval.
 If strict session-level isolation is required and cannot be demonstrated
 safely, stop Phase 4C and record the blocker.
 
-### Netlify Free and tester access
+### Cloudflare Access and Free-tier prerequisites
 
-[Netlify variable scopes](https://docs.netlify.com/build/environment-variables/overview/#scopes)
-are available on Pro and Enterprise. On credit-based Free, variables apply
-to all scopes, including Builds and Runtime. A signed-proxy variable on Free
-is therefore also a build-process exposure. Do not put its value in Git,
-the publish archive, manifest, browser JavaScript, or build logs. An approved
-Pro upgrade for Runtime scoping or an approved alternative secret-management
-and proxy design is required before publishing this fixture. This phase
-implements neither and sets no hosted credentials.
+Before exposing any deploy, configure Worker-level Cloudflare Access for
+both production and preview traffic. Set one Allow policy matching the
+owner's exact email address, with unmatched users denied. Protect the
+`workers.dev` endpoint and all version, deployment or preview URLs that can
+be reached. Preview URLs are disabled in the checked-in config. Keep them
+disabled unless their Access protection is verified. Confirm both signed-out
+denial and signed-in owner access on every reachable URL, including static
+assets and the API. The platform-level Access policy is the authentication
+gate. Static Assets Workers cannot use `ctx.access`. Robots and noindex
+remain indexing controls.
 
-The inspected Free team has one member. On credit-based Free, a
-[private project](https://docs.netlify.com/manage/security/secure-access-to-sites/project-visibility/)
-is visible only to the Team Owner, and
-[password protection](https://docs.netlify.com/manage/security/secure-access-to-sites/password-protection/)
-is unavailable. Identify the intended testers before provisioning. Owner-only
-testing can use private visibility after verification; other testers need the
-appropriate paid plan or a separately approved access design. Verify the site
-and every relevant deploy context deny unauthenticated access and allow an
-approved tester. Robots rules, noindex directives and an unlisted hostname
-are insufficient. Keep the fixture unpublished until this gate is satisfied.
+Check [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/)
+and [Zero Trust plans](https://www.cloudflare.com/plans/zero-trust-services/)
+against the account before provisioning. Workers Free currently allows
+100,000 Worker requests per day and 10 ms of CPU per invocation. Static asset
+requests served without Worker execution are free and unlimited. Check that
+the owner-only Access configuration fits the selected Zero Trust plan and
+that upstream Render and Neon usages fit their Free allowances. Stop if a
+paid upgrade would be needed.
 
 ### Render deployment gate
 
 1. **Repository/CI:** Check the reviewed code, CI conclusions and artifact
-   manifest. The approved deployment pin recorded for this plan is
-   `5062a9504209e196523a5ecce54ad814fb1ece53`. Obtain explicit approval of
-   any replacement SHA before deployment.
+   configuration. Approve the exact Worker and Render commit before
+   deployment. The previous Netlify-era pin does not support this contract.
 2. **Provider configuration:** Verify Render assigned
    `shweta-studio-checkout-fixture-api` the candidate HTTPS hostname
    `shweta-studio-checkout-fixture-api.onrender.com`. Confirm Singapore, Free,
@@ -175,12 +207,13 @@ are insufficient. Keep the fixture unpublished until this gate is satisfied.
    and verify the resulting deploy record. A mutable tag or unverified
    image is insufficient.
 3. **Live verification:** Verify the hostname and TLS certificate before
-   configuring Netlify routing. Startup must use the application credential,
+   configuring the Worker origin. Startup must use the application credential,
    perform no migrations and expose healthy `/healthz` only after identity
    and privilege verification. Confirm signed inventory GET and quotation
    POST, rejection of other API paths and methods, and blocking of payment
-   creation, verification, cancellation and webhooks. Verify tester access
-   and the proxy against the actual hosted endpoints.
+   creation, verification, cancellation and webhooks. Verify Cloudflare Access for every reachable URL and the proxy against
+   the actual hosted endpoints. Confirm unsigned direct Render API requests
+   fail and that the signed requests still cannot reach payment handlers.
 
 Provider configuration and live checks require separate Phase 4C
 authorization. Passing CI establishes repository readiness.

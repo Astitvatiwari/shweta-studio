@@ -89,8 +89,8 @@ const fixtureEnv = {
   STAGING_TEST_DATABASE_USER: application,
   STAGING_TEST_DATABASE_IDENTITY: marker,
   STAGING_TEST_MIGRATION_USER: migration,
-  STAGING_TEST_NETLIFY_SITE_URL: 'https://fixture-only.netlify.app',
-  STAGING_TEST_NETLIFY_PROXY_SIGNING_SECRET: randomBytes(32).toString('hex'),
+  STAGING_TEST_CLOUDFLARE_WORKER_AUDIENCE: 'shweta-studio-checkout-fixture',
+  STAGING_TEST_CLOUDFLARE_PROXY_SIGNING_SECRET: randomBytes(32).toString('hex'),
   RAZORPAY_KEY_ID: 'rzp_test_fixture',
   RAZORPAY_KEY_SECRET: 'synthetic-only',
   RAZORPAY_WEBHOOK_SECRET: 'synthetic-only'

@@ -1,4 +1,5 @@
 import { STAGING_CHECKOUT_FIXTURE_RENDER_SERVICE_NAME } from '../security/deployment-environment.js';
+import { hasWorkerSigningSecret, WORKER_AUDIENCE } from '../security/staging-worker-contract.js';
 
 /**
  * Synthetic checkout data for a separately configured staging test backend.
@@ -61,26 +62,35 @@ export function resolveStagingTestFixtureConfig(env = process.env, { purpose = '
   if (!modeRequested || !fixtureRequested) fail('both explicit staging-fixture gates are required.');
   if (env.NODE_ENV !== 'production') fail('the fixture backend must use the production server runtime.');
   if (env.STORAGE_BACKEND !== 'postgres') fail('the fixture backend must use PostgreSQL.');
-  if (!/^rzp_test_[A-Za-z0-9]+$/.test(env.RAZORPAY_KEY_ID || '')) {
-    fail('a Razorpay Test Mode key ID is required.');
-  }
-  if (!env.RAZORPAY_KEY_SECRET || !env.RAZORPAY_WEBHOOK_SECRET) {
-    fail('Razorpay Test Mode API and webhook secrets must be configured.');
-  }
-  if (!env.STAGING_TEST_NETLIFY_PROXY_SIGNING_SECRET ||
-      env.STAGING_TEST_NETLIFY_PROXY_SIGNING_SECRET.length < 32 ||
-      env.NETLIFY_PROXY_SIGNING_SECRET || env.NETLIFY_SITE_URL || env.STOREFRONT_ORIGINS) {
-    fail('a separate test-site proxy secret is required; normal Netlify proxy settings must be absent.');
-  }
   let testSiteUrl;
-  try {
-    testSiteUrl = new URL(env.STAGING_TEST_NETLIFY_SITE_URL);
-  } catch {
-    fail('a dedicated staging test-site URL is required.');
-  }
-  if (testSiteUrl.protocol !== 'https:' || !testSiteUrl.hostname.endsWith('.netlify.app') ||
-      testSiteUrl.pathname !== '/' || testSiteUrl.search || testSiteUrl.hash) {
-    fail('the fixture backend must be bound to a dedicated HTTPS Netlify staging test site.');
+  if (infrastructureOnly) {
+    if (!hasWorkerSigningSecret(env.STAGING_TEST_CLOUDFLARE_PROXY_SIGNING_SECRET) ||
+        env.STAGING_TEST_CLOUDFLARE_WORKER_AUDIENCE !== WORKER_AUDIENCE ||
+        env.STAGING_TEST_NETLIFY_PROXY_SIGNING_SECRET || env.STAGING_TEST_NETLIFY_SITE_URL ||
+        env.NETLIFY_PROXY_SIGNING_SECRET || env.NETLIFY_SITE_URL || env.STOREFRONT_ORIGINS) {
+      fail('the dedicated Cloudflare Worker proxy configuration is required.');
+    }
+  } else {
+    if (!/^rzp_test_[A-Za-z0-9]+$/.test(env.RAZORPAY_KEY_ID || '')) {
+      fail('a Razorpay Test Mode key ID is required.');
+    }
+    if (!env.RAZORPAY_KEY_SECRET || !env.RAZORPAY_WEBHOOK_SECRET) {
+      fail('Razorpay Test Mode API and webhook secrets must be configured.');
+    }
+    if (!env.STAGING_TEST_NETLIFY_PROXY_SIGNING_SECRET ||
+        env.STAGING_TEST_NETLIFY_PROXY_SIGNING_SECRET.length < 32 ||
+        env.NETLIFY_PROXY_SIGNING_SECRET || env.NETLIFY_SITE_URL || env.STOREFRONT_ORIGINS) {
+      fail('a separate test-site proxy secret is required; normal Netlify proxy settings must be absent.');
+    }
+    try {
+      testSiteUrl = new URL(env.STAGING_TEST_NETLIFY_SITE_URL);
+    } catch {
+      fail('a dedicated staging test-site URL is required.');
+    }
+    if (testSiteUrl.protocol !== 'https:' || !testSiteUrl.hostname.endsWith('.netlify.app') ||
+        testSiteUrl.pathname !== '/' || testSiteUrl.search || testSiteUrl.hash) {
+      fail('the fixture backend must be bound to a dedicated HTTPS Netlify staging test site.');
+    }
   }
 
   // Fixture mode must have its own URL. Normal staging/production URLs are
@@ -110,6 +120,14 @@ export function resolveStagingTestFixtureConfig(env = process.env, { purpose = '
 
   if (!['runtime', 'migration'].includes(purpose)) fail('unknown fixture purpose.');
   const twoRole = env.STAGING_TEST_ROLE_MODE === 'separate';
+  if (infrastructureOnly) {
+    if (!twoRole) fail('checkout fixtures require separate roles.');
+    const loopback = ['127.0.0.1', 'localhost'].includes(expectedHost);
+    if (!loopback && (!expectedHost.endsWith('.neon.tech') ||
+        env.DATABASE_PROVIDER !== 'neon' || env.DATABASE_DRIVER !== 'pg-native')) {
+      fail('checkout fixtures require native Neon connections outside loopback tests.');
+    }
+  }
   if (env.STAGING_TEST_ROLE_MODE && !twoRole) fail('unknown fixture role mode.');
   if (String(env.DATABASE_PROVIDER || '').trim().toLowerCase() === 'neon' && !twoRole) fail('Neon fixtures require separate roles.');
   if (!twoRole && (env.STAGING_TEST_MIGRATION_USER || env.STAGING_TEST_MIGRATION_URL)) fail('separate role configuration is incomplete.');
@@ -150,7 +168,9 @@ export function resolveStagingTestFixtureConfig(env = process.env, { purpose = '
     identity: env.STAGING_TEST_DATABASE_IDENTITY,
     databaseHost: url.hostname,
     proxySecret: env.STAGING_TEST_NETLIFY_PROXY_SIGNING_SECRET,
-    siteUrl: testSiteUrl.origin
+    siteUrl: testSiteUrl?.origin,
+    workerSecret: infrastructureOnly ? env.STAGING_TEST_CLOUDFLARE_PROXY_SIGNING_SECRET : undefined,
+    workerAudience: infrastructureOnly ? env.STAGING_TEST_CLOUDFLARE_WORKER_AUDIENCE : undefined
   });
 }
 
