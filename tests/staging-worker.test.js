@@ -21,6 +21,7 @@ test('the asset binding serves only the four smoke files and handles 404', async
   assert.deepEqual(config.assets, {
     directory: './staging/site', binding: 'ASSETS', run_worker_first: ['/api', '/api/*'], not_found_handling: '404-page'
   });
+  assert.equal(config.workers_dev, false);
   assert.equal(config.preview_urls, false);
   assert.equal(config.routes, undefined);
   assert.deepEqual(config.secrets.required, ['STAGING_WORKER_SIGNING_SECRET']);

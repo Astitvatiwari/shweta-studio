@@ -174,25 +174,55 @@ safely, stop Phase 4C and record the blocker.
 
 ### Cloudflare Access and Free-tier prerequisites
 
-Before exposing any deploy, configure Worker-level Cloudflare Access for
-both production and preview traffic. Set one Allow policy matching the
-owner's exact email address, with unmatched users denied. Protect the
-`workers.dev` endpoint and all version, deployment or preview URLs that can
-be reached. Preview URLs are disabled in the checked-in config. Keep them
-disabled unless their Access protection is verified. Confirm both signed-out
-denial and signed-in owner access on every reachable URL, including static
-assets and the API. The platform-level Access policy is the authentication
-gate. Static Assets Workers cannot use `ctx.access`. Robots and noindex
-remain indexing controls.
+The checked-in staging Worker config is deliberately **dark by default**:
+`workers_dev: false` and `preview_urls: false`. This prevents the initial
+Worker deployment from publishing a `workers.dev` URL or preview URLs.
+Do not add a custom domain or route during the initial dark deployment.
+
+Follow this order. Never briefly enable a public URL just to finish Access
+setup:
+
+1. **Confirm the account is free to use.** Check the actual Cloudflare
+   dashboard plan and usage, including Workers and Zero Trust Access. Use
+   the owner-only Access setup only if the account confirms it is available
+   without a paid upgrade. Stop if a paid plan, paid add-on, or billing change
+   would be required.
+2. **Deploy the dark Worker only after separate deployment approval.** Keep
+   both flags false and do not configure a public route, custom domain or
+   preview URL. The repository change in this phase does not authorize a
+   Cloudflare deployment.
+3. **Attach Worker-level Cloudflare Access while the Worker is still dark.**
+   Create one Allow policy matching only the owner's exact email address;
+   unmatched users must be denied. Confirm the application targets the Worker
+   itself, not just one hostname, so its protection covers the Worker and
+   every associated URL.
+4. **Verify policy coverage before publishing a URL.** Confirm the policy
+   covers the eventual `workers.dev` hostname and any version/deployment URL
+   that can be reached. Keep preview URLs disabled. If the dashboard cannot
+   attach and verify Worker-level Access while the Worker is dark, stop here.
+   Do not temporarily set `workers_dev: true` to bootstrap Access and do not
+   expose an unprotected URL.
+5. **Test the gate before enabling `workers_dev`.** Signed-out requests to
+   the HTML page, `/smoke.js`, `/robots.txt`, `GET /api/inventory` and
+   `POST /api/checkout/quote` must all be denied by Access. Signed-in owner
+   requests must reach the HTML/JavaScript assets and both permitted API
+   operations. Confirm the Worker still rejects all other API routes and
+   methods. Verify every reachable hostname and version/deployment URL.
+6. **Publish only after the Access checks pass.** In a separate reviewed
+   repository change, enable `workers_dev: true` while leaving
+   `preview_urls: false`; then obtain separate approval before deploying
+   that revision. Access must already be attached and must remain enforced
+   for the resulting `workers.dev` URL and any reachable version/deployment
+   URLs. Do not enable preview URLs as part of this sequence.
 
 Check [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/)
 and [Zero Trust plans](https://www.cloudflare.com/plans/zero-trust-services/)
-against the account before provisioning. Workers Free currently allows
-100,000 Worker requests per day and 10 ms of CPU per invocation. Static asset
-requests served without Worker execution are free and unlimited. Check that
-the owner-only Access configuration fits the selected Zero Trust plan and
-that upstream Render and Neon usages fit their Free allowances. Stop if a
-paid upgrade would be needed.
+against the actual account before any provisioning. Published Free-tier
+limits are not proof that this account's selected features or usage are free.
+Static asset requests served without Worker execution may be free, but verify
+the current account billing and usage rather than assuming. Check that
+upstream Render and Neon usage also fits their Free allowances. Stop if any
+step would incur a charge or require a paid upgrade.
 
 ### Render deployment gate
 
