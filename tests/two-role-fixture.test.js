@@ -93,10 +93,23 @@ try {
     finally { migrationClient.release(); }
   }
   assert.equal((await migrationPool.query("SELECT to_regclass('rollback_probe') AS name")).rows[0].name,null);
-  const wrongDatabase=new URL(roleUrl(app));wrongDatabase.pathname='/postgres';
-  const deniedDatabase=createPostgresPool(wrongDatabase.toString(),{max:1},{env});
-  // Database identity validation must reject even when provider-wide PUBLIC CONNECT exists.
-  try { await assert.rejects(verifyStagingTestDatabaseIdentity(deniedDatabase.query.bind(deniedDatabase),config),/configuration rejected/); } finally { await deniedDatabase.end(); }
+  const maintenanceName = decodeURIComponent(u.pathname.slice(1));
+  const wrongDatabase = new URL(roleUrl(app));
+  wrongDatabase.pathname = u.pathname;
+  const maintenancePool = createPostgresPool(wrongDatabase.toString(), { max: 1 }, { env });
+  try {
+    const session = await maintenancePool.connect();
+    try {
+      assert.deepEqual((await session.query('SELECT current_database() AS database, current_user AS role')).rows[0],
+        { database: maintenanceName, role: app });
+      await assert.rejects(verifyStagingTestDatabaseIdentity(session.query.bind(session), config),
+        /does not match the dedicated fixture database/);
+    } finally {
+      session.release();
+    }
+  } finally {
+    await maintenancePool.end();
+  }
   const wrong=new URL(roleUrl(app));wrong.password='incorrect';const rejected=createPostgresPool(wrong.toString(),{max:1},{env});try{await assert.rejects(rejected.query('SELECT 1'),error => isPasswordRejection(error, native));}finally{await rejected.end();}
   if(process.env.RUNTIME_IMAGE) {
     const name='shweta-runtime-check-'+process.pid, file='/tmp/shweta-runtime-'+process.pid+'.env';

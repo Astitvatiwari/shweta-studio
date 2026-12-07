@@ -77,19 +77,110 @@ the existing site.
 
 After separate provisioning authorization, use
 `db/staging-checkout-provisioning.sql` with psql on the new empty project.
-The provisioner supplies the expected hostname, provisioner role name, two
-distinct client-generated SCRAM verifiers and the marker through the script's
-documented environment names. Use the direct Neon endpoint and enforce
+The provisioner supplies the expected hostname, provisioner role name,
+maintenance database name, two distinct client-generated SCRAM verifiers and
+the marker through the script's documented environment names. Use the direct Neon endpoint and enforce
 libpq system trust, hostname verification and required channel binding.
-Provisioning creates the database first and configures roles, schema
-privileges and the marker in a transaction. If that transaction fails,
-investigate the newly created database before any retry because database
-creation itself is outside the transaction. Use the separate migration runner
-for the initializer and migrations described above. Neither operational
+Set `STAGING_PROVISION_MAINTENANCE_DB` to the independently verified starting
+database, commonly `neondb`. The script checks the exact starting database,
+host and login over TLS. It creates the fixture database with connections
+disabled, removes its PUBLIC privileges, then enables connections for the
+owner. It configures roles, schema privileges and the marker in a separate
+transaction. The script writes no ACLs to the maintenance database.
+
+If any step fails, record the failing step and inspect the target's owner,
+`datallowconn`, ACL, roles, schema and marker using the provisioner. Database
+creation and its initial ACL statements are outside the transaction, so a
+failed run can leave a database behind even though roles, default privileges
+and the marker rolled back. The script refuses an existing target. Keep the
+partial database for review. Authorize recovery or a fresh disposable target
+separately before retrying. Do not drop the database or weaken grants
+automatically. Use the separate migration runner for the initializer and
+migrations described above. Neither operational
 credential belongs in the repository or image. Never pass the migration
 credential to the API.
 
 `npm run test:staging-provisioning` rehearses the actual SQL on a disposable
-loopback PostgreSQL peer. Hosted validation must independently prove Neon
-role transfer permissions, certificate trust, exact database identity and
-that the operational roles cannot access unrelated databases.
+loopback PostgreSQL peer.
+
+### Neon ownership and connection boundaries
+
+A new Neon project's default database, commonly `neondb`, belongs to its
+default role. Review the [Neon role model](https://neon.com/docs/manage/roles),
+[database ownership](https://neon.com/docs/manage/databases), and
+[privilege guidance](https://neon.com/docs/manage/database-access). The
+provisioner needs the provider-supported ability to create a database and
+SQL roles, grant and revoke temporary SET permission, and transfer the
+fixture's public schema. Reject provisioning if those checks fail. Create the
+operational logins through SQL. The Console and API can grant
+`neon_superuser`; neither login may hold that or any other role membership.
+PostgreSQL may keep a creator's ADMIN-only record over the created roles.
+It must confer neither SET nor inheritance rights.
+
+The rehearsal proves three different outcomes:
+
+- An application session connects to the intended database, but an incorrect
+  marker rejects startup before the server listens.
+- With the synthetic maintenance database's default PUBLIC CONNECT, the
+  app can connect. Fixture identity, object ownership, schema CREATE and
+  access to protected data are independently rejected.
+- In the CI-owned maintenance model only, removing PUBLIC CONNECT results in
+  a connection-time server denial with SQLSTATE `42501`. A REVOKE from the
+  app role alone leaves its effective PUBLIC CONNECT intact.
+
+This is evidence for PostgreSQL's grant model. The actual Neon maintenance
+database remains provider-dependent. In the independently authorized new
+project, test connections separately from identity and privilege checks for
+both operational logins. If a maintenance connection succeeds, verify the
+absence of ownership, schema CREATE, protected DML and privileged membership
+using synthetic records only. Record the observed outcome. Do not revoke
+PUBLIC CONNECT or TEMP from the hosted maintenance database without an impact
+review covering every affected provider and project role and separate approval.
+If strict session-level isolation is required and cannot be demonstrated
+safely, stop Phase 4C and record the blocker.
+
+### Netlify Free and tester access
+
+[Netlify variable scopes](https://docs.netlify.com/build/environment-variables/overview/#scopes)
+are available on Pro and Enterprise. On credit-based Free, variables apply
+to all scopes, including Builds and Runtime. A signed-proxy variable on Free
+is therefore also a build-process exposure. Do not put its value in Git,
+the publish archive, manifest, browser JavaScript, or build logs. An approved
+Pro upgrade for Runtime scoping or an approved alternative secret-management
+and proxy design is required before publishing this fixture. This phase
+implements neither and sets no hosted credentials.
+
+The inspected Free team has one member. On credit-based Free, a
+[private project](https://docs.netlify.com/manage/security/secure-access-to-sites/project-visibility/)
+is visible only to the Team Owner, and
+[password protection](https://docs.netlify.com/manage/security/secure-access-to-sites/password-protection/)
+is unavailable. Identify the intended testers before provisioning. Owner-only
+testing can use private visibility after verification; other testers need the
+appropriate paid plan or a separately approved access design. Verify the site
+and every relevant deploy context deny unauthenticated access and allow an
+approved tester. Robots rules, noindex directives and an unlisted hostname
+are insufficient. Keep the fixture unpublished until this gate is satisfied.
+
+### Render deployment gate
+
+1. **Repository/CI:** Check the reviewed code, CI conclusions and artifact
+   manifest. The approved deployment pin recorded for this plan is
+   `5062a9504209e196523a5ecce54ad814fb1ece53`. Obtain explicit approval of
+   any replacement SHA before deployment.
+2. **Provider configuration:** Verify Render assigned
+   `shweta-studio-checkout-fixture-api` the candidate HTTPS hostname
+   `shweta-studio-checkout-fixture-api.onrender.com`. Confirm Singapore, Free,
+   auto-deploy off, and the repository Dockerfile. Inspect the approved initial
+   deployment path for automatic deployment on creation. Pin the exact SHA
+   and verify the resulting deploy record. A mutable tag or unverified
+   image is insufficient.
+3. **Live verification:** Verify the hostname and TLS certificate before
+   configuring Netlify routing. Startup must use the application credential,
+   perform no migrations and expose healthy `/healthz` only after identity
+   and privilege verification. Confirm signed inventory GET and quotation
+   POST, rejection of other API paths and methods, and blocking of payment
+   creation, verification, cancellation and webhooks. Verify tester access
+   and the proxy against the actual hosted endpoints.
+
+Provider configuration and live checks require separate Phase 4C
+authorization. Passing CI establishes repository readiness.

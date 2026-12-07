@@ -7,19 +7,22 @@
 \set VERBOSITY terse
 \set expected_host ''
 \set expected_provisioner ''
+\set expected_maintenance_db ''
 \set migration_verifier ''
 \set application_verifier ''
 \set fixture_marker ''
 \getenv expected_host STAGING_PROVISION_HOST
 \getenv expected_provisioner STAGING_PROVISION_USER
+\getenv expected_maintenance_db STAGING_PROVISION_MAINTENANCE_DB
 \getenv migration_verifier STAGING_PROVISION_MIGRATION_SCRAM
 \getenv application_verifier STAGING_PROVISION_APPLICATION_SCRAM
 \getenv fixture_marker STAGING_TEST_DATABASE_IDENTITY
 
 -- 1. Refuse an existing target or wrong connection before creating the database.
-SELECT (:'HOST' = :'expected_host' AND :'expected_host' <> ''
-  AND current_user = :'expected_provisioner'
+SELECT (:'HOST' = :'expected_host' AND :'expected_host' ~ '^[A-Za-z0-9.-]+$'
+  AND session_user = :'expected_provisioner' AND current_user = session_user
   AND current_user NOT IN ('shweta_checkout_fixture_app', 'shweta_checkout_fixture_migration')
+  AND current_database() = :'expected_maintenance_db'
   AND current_database() <> 'shweta_studio_checkout_test'
   AND EXISTS (SELECT 1 FROM pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl)
   AND NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'shweta_studio_checkout_test')
@@ -34,13 +37,17 @@ SELECT (:'HOST' = :'expected_host' AND :'expected_host' <> ''
 DO $$ BEGIN RAISE EXCEPTION 'Staging provisioning preflight rejected the connection or inputs'; END $$;
 \endif
 
-CREATE DATABASE shweta_studio_checkout_test TEMPLATE template0;
+-- Close the initial PUBLIC CONNECT window. Every ACL statement targets the
+-- newly created fixture database; the maintenance database ACL is untouched.
+CREATE DATABASE shweta_studio_checkout_test TEMPLATE template0 ALLOW_CONNECTIONS false;
+REVOKE ALL ON DATABASE shweta_studio_checkout_test FROM PUBLIC;
+ALTER DATABASE shweta_studio_checkout_test ALLOW_CONNECTIONS true;
 
 -- 2. Create and configure both SQL-managed logins without provider role memberships.
 \connect -reuse-previous=on shweta_studio_checkout_test
 SELECT (:'HOST' = :'expected_host'
   AND current_database() = 'shweta_studio_checkout_test'
-  AND current_user = :'expected_provisioner'
+  AND session_user = :'expected_provisioner' AND current_user = session_user
   AND EXISTS (SELECT 1 FROM pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl)
   AND EXISTS (SELECT 1 FROM pg_database WHERE datname = current_database() AND datdba = current_user::regrole)
 ) AS approved_connection \gset
@@ -58,7 +65,6 @@ CREATE ROLE shweta_checkout_fixture_app LOGIN NOINHERIT NOSUPERUSER NOCREATEDB
 \unset application_verifier
 
 -- 3. Scope privileges and ownership to this database.
-REVOKE ALL ON DATABASE shweta_studio_checkout_test FROM PUBLIC;
 GRANT CONNECT ON DATABASE shweta_studio_checkout_test
   TO shweta_checkout_fixture_migration, shweta_checkout_fixture_app;
 ALTER ROLE shweta_checkout_fixture_migration IN DATABASE shweta_studio_checkout_test SET search_path TO public;
@@ -104,7 +110,7 @@ DECLARE
   migration constant name := 'shweta_checkout_fixture_migration';
   role_name name;
 BEGIN
-  IF (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public') <> migration
+  IF NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'public' AND nspowner = migration::regrole)
      OR EXISTS (
        SELECT 1 FROM pg_auth_members
        WHERE member IN (application::regrole, migration::regrole)
@@ -113,6 +119,18 @@ BEGIN
           ))
      ) THEN
     RAISE EXCEPTION 'Unexpected staging schema ownership or role membership';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'shweta_fixture_meta' AND c.relname = 'database_identity'
+      AND n.nspowner = current_user::regrole AND c.relowner = current_user::regrole
+  ) OR EXISTS (
+    SELECT 1 FROM pg_database d
+    CROSS JOIN LATERAL aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) acl
+    WHERE d.datname = current_database() AND acl.grantee = 0
+  ) THEN
+    RAISE EXCEPTION 'Unexpected fixture marker ownership or PUBLIC database privileges';
   END IF;
 
   FOREACH role_name IN ARRAY ARRAY[application, migration] LOOP
