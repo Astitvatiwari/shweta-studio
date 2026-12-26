@@ -197,11 +197,16 @@ test('signed-in Worker proxies only permitted fixture routes and rejects payment
   const { response, network } = await loginForSession(t);
   assert.equal(response.status, 200);
   const sessionCookie = cookieFromResponse(response, '__Host-shweta_google_session');
+  const usedNonces = new Set();
   network.onUpstream = async (input, options) => {
     const target = new URL(String(input));
     assert.equal(target.origin, origin);
     assert.equal(options.redirect, 'error');
     const headers = new Headers(options.headers);
+    const nonce = headers.get(WORKER_HEADERS.nonce);
+    assert.match(nonce, /^[0-9a-f]{64}$/);
+    assert.equal(usedNonces.has(nonce), false);
+    usedNonces.add(nonce);
     const fields = Object.values(WORKER_HEADERS);
     if (options.method === 'POST') fields.push('content-type');
     assert.deepEqual([...headers.keys()].sort(), fields.sort());
@@ -251,7 +256,7 @@ test('logout clears the short-lived session and missing API signing secret fails
   assert.equal(unavailable.status, 503);
 });
 
-test('Render fixture identity remains separate and existing signature contract remains unchanged', () => {
+test('Render fixture identity remains separate and v2 signature contract enforces timestamp and nonce', () => {
   const render = { RENDER: 'true', RENDER_SERVICE_NAME: 'shweta-studio-checkout-fixture-api',
     SHWETA_RUNTIME_MODE: 'staging-fixture', SHWETA_STAGING_TEST_FIXTURE: 'enabled',
     NODE_ENV: 'production', STORAGE_BACKEND: 'postgres' };

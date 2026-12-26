@@ -83,16 +83,12 @@ before using the raw signed bytes to parse JSON.
 
 The signature is lowercase hex HMAC-SHA256 over the UTF-8 JSON serialization
 of the ordered array
-`["shweta-staging-worker-v1", timestamp, method, pathname, audience, bodyHash]`.
+`["shweta-staging-worker-v2", timestamp, method, pathname, audience, bodyHash, nonce]`.
 Each element is a string. The timestamp is canonical Unix seconds, the
 method and pathname are exact, and the body hash is lowercase hex SHA-256 of
 the forwarded bytes, including the empty body for GET. Headers are
 `X-Shweta-Worker-Timestamp`, `X-Shweta-Worker-Audience` and
-`X-Shweta-Worker-Signature`. Render uses constant-time digest comparison and
-allows 60 seconds of clock skew in either direction. A correctly signed
-request can be replayed inside that window. The two operations create no
-orders or payments. State-changing operations require a separately reviewed
-anti-replay design.
+`X-Shweta-Worker-Signature` and `X-Shweta-Worker-Nonce`. Each request uses 32 random bytes encoded as lowercase hex. Render validates the signature and timestamp before atomically claiming the nonce in its fixture-only PostgreSQL ledger. Claims persist across restarts, expire after the acceptance window, and are capped at 4096 live entries. Duplicate or expired claims are rejected; unavailable replay storage fails closed. The two operations create no orders or payments. Mutating routes remain forbidden.
 
 | Target | Configuration |
 |---|---|
@@ -115,8 +111,7 @@ maintenance database name, two distinct client-generated SCRAM verifiers and
 the marker through the script's documented environment names. Use the direct Neon endpoint and enforce
 libpq system trust, hostname verification and required channel binding.
 Set `STAGING_PROVISION_MAINTENANCE_DB` to the independently verified starting
-database, commonly `neondb`. The script checks the exact starting database,
-host and login over TLS. It creates the fixture database with connections
+database, commonly `neondb`. The script reconnects explicitly with libpq `sslmode=verify-full`, required channel binding and (for Neon) `sslrootcert=system`, before permitting any mutation. Conventional PostgreSQL additionally checks server-side TLS; Neon terminates TLS at its proxy so client verification is authoritative. It checks the exact starting database, host and login. It creates the fixture database with connections
 disabled, removes its PUBLIC privileges, then enables connections for the
 owner. It configures roles, schema privileges and the marker in a separate
 transaction. The script writes no ACLs to the maintenance database.

@@ -91,7 +91,19 @@ async function defaultTransaction(work) {
 export function createPostgresStore({ query = pool.query.bind(pool), transaction = defaultTransaction,
   catalog = runtimeCatalog, fixtureConfig = stagingTestFixtureConfig } = {}) {
   async function verifyDatabaseIdentity() {
-    return verifyStagingTestDatabaseIdentity(query, fixtureConfig, { requireFixtureOnlyData: true });
+    await verifyStagingTestDatabaseIdentity(query, fixtureConfig, { requireFixtureOnlyData: true });
+    if (fixtureConfig.infrastructureOnly) {
+      const { rows } = await query(`SELECT has_function_privilege(current_user,
+        'shweta_fixture_meta.claim_worker_nonce(text,bigint)', 'EXECUTE') AS allowed`);
+      if (rows[0]?.allowed !== true) throw new Error('Fixture replay protection unavailable.');
+    }
+    return true;
+  }
+
+  async function claimStagingWorkerNonce(nonce, timestamp) {
+    if (!fixtureConfig.infrastructureOnly) return false;
+    const { rows } = await query('SELECT shweta_fixture_meta.claim_worker_nonce($1::text,$2::bigint) AS claimed', [nonce, timestamp]);
+    return rows[0]?.claimed === true;
   }
 
   async function seedCatalog(client) {
@@ -545,7 +557,7 @@ export function createPostgresStore({ query = pool.query.bind(pool), transaction
   return { getInventory, getSanitizedInventory, getOrders, saveStoreTransaction, cleanExpiredReservations,
     updateOrderPaymentStatus, cancelCheckoutReservation, initializeInventory, getArtworkInventory,
     getSanitizedArtworkInventory, purchaseOriginal, commissionArtwork, createCartOrder, quoteCart,
-    resetTestStore, updateRazorpayOrderId, verifyDatabaseIdentity, close: () => pool.end() };
+    resetTestStore, updateRazorpayOrderId, verifyDatabaseIdentity, claimStagingWorkerNonce, close: () => pool.end() };
 }
 
 const store = createPostgresStore();
@@ -566,5 +578,6 @@ export const quoteCart = store.quoteCart;
 export const resetTestStore = store.resetTestStore;
 export const updateRazorpayOrderId = store.updateRazorpayOrderId;
 export const verifyDatabaseIdentity = store.verifyDatabaseIdentity;
+export const claimStagingWorkerNonce = store.claimStagingWorkerNonce;
 export const closeStore = store.close;
 export { calculatePreparationTime, getAuthoritativePrice, sanitizeStorefrontItem };

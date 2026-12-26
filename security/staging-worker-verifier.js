@@ -11,12 +11,14 @@ export function verifyStagingWorkerRequest({ headers, method, pathname, body, se
 
   const timestamp = headers[WORKER_HEADERS.timestamp];
   const signature = headers[WORKER_HEADERS.signature];
+  const nonce = headers[WORKER_HEADERS.nonce];
   if (typeof timestamp !== 'string' || !/^[1-9][0-9]{9}$/.test(timestamp) ||
       Math.abs(nowSeconds - Number(timestamp)) > WORKER_SIGNATURE_WINDOW_SECONDS ||
+      typeof nonce !== 'string' || !/^[0-9a-f]{64}$/.test(nonce) ||
       typeof signature !== 'string' || !/^[0-9a-f]{64}$/.test(signature)) return false;
 
   const bodyHash = createHash('sha256').update(body).digest('hex');
   const expected = createHmac('sha256', secret)
-    .update(workerSigningPayload(timestamp, method, pathname, audience, bodyHash)).digest();
+    .update(workerSigningPayload(timestamp, method, pathname, audience, bodyHash, nonce)).digest();
   return timingSafeEqual(expected, Buffer.from(signature, 'hex'));
 }

@@ -271,8 +271,14 @@ CI=true PGSSLMODE=require NODE_EXTRA_CA_CERTS="$WORK_DIR/ca.crt" \
 
 echo "Rehearsing standalone staging provisioning SQL against the disposable PostgreSQL peer."
 CI=true PGSSLMODE=require NODE_EXTRA_CA_CERTS="$WORK_DIR/ca.crt" \
-  TEST_DATABASE_URL="$ADMIN_HOST_URL" STAGING_PROVISION_TEST_CA_FILE="$WORK_DIR/ca.crt" \
+  TEST_DATABASE_URL="$ADMIN_HOST_URL" STAGING_PROVISION_TEST_CA_FILE="$WORK_DIR/ca.crt" STAGING_PROVISION_TEST_WRONG_CA_FILE="$WORK_DIR/wrong-ca.crt" \
   npm run test:staging-provisioning
+
+echo "Rehearsing system-trust TLS reconnect for a Neon-shaped disposable loopback peer."
+CI=true PGSSLMODE=require NODE_EXTRA_CA_CERTS="$WORK_DIR/ca.crt" \
+  TEST_DATABASE_URL="$ADMIN_HOST_URL" STAGING_PROVISION_TEST_CA_FILE="$WORK_DIR/ca.crt" \
+  STAGING_PROVISION_TEST_WRONG_CA_FILE="$WORK_DIR/wrong-ca.crt" \
+  STAGING_PROVISION_TEST_NEON_ALIAS=phase6-main.neon.tech npm run test:staging-provisioning
 
 echo "Running Chromium browser verification."
 CI=true NODE_ENV=test ALLOW_DEMO_CHECKOUT=true \

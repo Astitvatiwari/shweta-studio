@@ -37,4 +37,5 @@ export const quoteCart = store.quoteCart;
 export const resetTestStore = store.resetTestStore;
 export const updateRazorpayOrderId = store.updateRazorpayOrderId;
 export const verifyDatabaseIdentity = store.verifyDatabaseIdentity || (() => Promise.resolve(true));
+export const claimStagingWorkerNonce = store.claimStagingWorkerNonce || (() => Promise.resolve(false));
 export const closeStore = store.closeStore || (() => Promise.resolve());

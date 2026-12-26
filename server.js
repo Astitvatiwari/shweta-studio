@@ -13,7 +13,7 @@ import { safeAdminKeyMatch, safeClientError, verifyNetlifyProxySignature } from 
 import { recordPaymentFailure } from './payments/payment-failure-webhook.js';
 import { assertProductionCheckoutConfiguration, createRazorpayGatewayOrder, getRazorpayFailureLogFields, resolveRazorpayOrderFailure, verifyRazorpayCapturedPayment } from './payments/razorpay-gateway.js';
 import { verifyStagingWorkerRequest } from './security/staging-worker-verifier.js';
-import { isWorkerJson, WORKER_MAX_BODY_BYTES } from './security/staging-worker-contract.js';
+import { isWorkerJson, WORKER_MAX_BODY_BYTES, WORKER_HEADERS } from './security/staging-worker-contract.js';
 import { isStagingSmokeRoute } from './security/staging-smoke-routes.js';
 import { publicOrder, publicOrderStatus } from './api/public-order.js';
 import {
@@ -28,7 +28,8 @@ import {
   cancelCheckoutReservation,
   resetTestStore,
   updateRazorpayOrderId,
-  verifyDatabaseIdentity
+  verifyDatabaseIdentity,
+  claimStagingWorkerNonce
 } from './data/inventory-store.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -424,6 +425,15 @@ async function handleRequest(req, res) {
       headers: req.headers, method: req.method, pathname, body: signedBody,
       secret: stagingTestFixtureConfig.workerSecret, audience: stagingTestFixtureConfig.workerAudience
     })) return sendJson(res, 403, { success: false, error: 'Request could not be authenticated.' });
+    // Claim only after cryptographic verification; PostgreSQL arbitrates across
+    // concurrent requests and restarts. No route is reached if the ledger fails.
+    try {
+      if (!await claimStagingWorkerNonce(req.headers[WORKER_HEADERS.nonce], req.headers[WORKER_HEADERS.timestamp])) {
+        return sendJson(res, 403, { success: false, error: 'Request could not be authenticated.' });
+      }
+    } catch {
+      return sendJson(res, 503, { success: false, error: 'Staging request authentication unavailable.' });
+    }
   } else if (process.env.NODE_ENV === 'production' && pathname.startsWith('/api/') && !isPaymentWebhook) {
     const proxySecret = stagingTestFixtureConfig.enabled
       ? stagingTestFixtureConfig.proxySecret

@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { workerSigningPayload, WORKER_HEADERS } from '../security/staging-worker-contract.js';
 
-export function signFixtureRequest(method, pathname, body, secret, audience, timestamp = String(Math.floor(Date.now() / 1000))) {
+export function signFixtureRequest(method, pathname, body, secret, audience, timestamp = String(Math.floor(Date.now() / 1000)), nonce = randomBytes(32).toString('hex')) {
   const hash = createHash('sha256').update(body ?? '').digest('hex');
   return {
     [WORKER_HEADERS.timestamp]: timestamp,
     [WORKER_HEADERS.audience]: audience,
+    [WORKER_HEADERS.nonce]: nonce,
     [WORKER_HEADERS.signature]: createHmac('sha256', secret)
-      .update(workerSigningPayload(timestamp, method, pathname, audience, hash)).digest('hex')
+      .update(workerSigningPayload(timestamp, method, pathname, audience, hash, nonce)).digest('hex')
   };
 }
 
@@ -30,6 +31,10 @@ export async function verifyStagingSmokeHttp(origin, env) {
   assert.equal((await fetchRoute(inventory, 'GET', undefined, sign('GET', inventory))).status, 200);
   assert.equal((await fetchRoute(inventory)).status, 403);
   assert.equal((await fetchRoute(quote, 'POST', payload, quoteSignature)).status, 200);
+  assert.equal((await fetchRoute(quote, 'POST', payload, quoteSignature)).status, 403, 'repeated signed request is rejected');
+  const simultaneous = sign('GET', inventory);
+  const attempts = await Promise.all(Array.from({ length: 5 }, () => fetchRoute(inventory, 'GET', undefined, simultaneous)));
+  assert.deepEqual(attempts.map(r => r.status).sort(), [200, 403, 403, 403, 403], 'only one concurrent use succeeds');
   const now = Math.floor(Date.now() / 1000);
   for (const invalid of [
     sign('POST', quote, payload, 'wrong'),
@@ -40,7 +45,9 @@ export async function verifyStagingSmokeHttp(origin, env) {
     sign('POST', inventory, payload),
     { ...quoteSignature, [WORKER_HEADERS.signature]: 'f'.repeat(64) },
     { ...quoteSignature, [WORKER_HEADERS.signature]: 'x'.repeat(64) },
-    { ...quoteSignature, [WORKER_HEADERS.timestamp]: 'invalid' }
+    { ...quoteSignature, [WORKER_HEADERS.timestamp]: 'invalid' },
+    { ...quoteSignature, [WORKER_HEADERS.nonce]: randomBytes(32).toString('hex') },
+    { ...quoteSignature, [WORKER_HEADERS.nonce]: '' }
   ]) assert.equal((await fetchRoute(quote, 'POST', payload, invalid)).status, 403);
   assert.equal((await fetchRoute(quote, 'POST', payload + ' ', quoteSignature)).status, 403);
   for (const [body, status] of [['', 400], ['{', 400], ['x'.repeat(50001), 413]]) {

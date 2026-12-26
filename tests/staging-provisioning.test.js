@@ -19,7 +19,9 @@ const caPath = process.env.STAGING_PROVISION_TEST_CA_FILE;
 assert.ok(caPath, 'the disposable PostgreSQL CA is required');
 const scriptPath = fileURLToPath(new URL('../db/staging-checkout-provisioning.sql', import.meta.url));
 const sql = await readFile(scriptPath, 'utf8');
-assert.doesNotMatch(sql, /PASSWORD\s+(?:'(?!:)|"[^:]|\$)|postgres(?:ql)?:\/\//i);
+assert.doesNotMatch(sql, /PASSWORD\s+(?:'(?!:)|"[^:]|\$)|postgres(?:ql)?:\/\/[^@\s'"]+:[^@\s'"]+@/i);
+assert.match(sql, /sslmode=verify-full&channel_binding=require&gssencmode=disable/);
+assert.match(sql, /sslrootcert=system/);
 assert.equal((sql.match(/PASSWORD :'\w+_verifier'/g) || []).length, 2);
 
 const database = 'shweta_studio_checkout_test';
@@ -50,9 +52,17 @@ function connectionUrl(login, password, databaseName = database) {
   return url.toString();
 }
 
+const neonAlias = process.env.STAGING_PROVISION_TEST_NEON_ALIAS;
+if (neonAlias) {
+  assert.equal(neonAlias, 'phase6-main.neon.tech');
+  assert.equal(target.hostname, '127.0.0.1');
+  assert.equal(target.port, '5433');
+}
+const provisionHost = neonAlias || target.hostname;
 const psqlEnv = {
   PATH: process.env.PATH,
-  PGHOST: target.hostname,
+  PGHOST: provisionHost,
+  ...(neonAlias ? { PGHOSTADDR: '127.0.0.1', SSL_CERT_FILE: caPath } : {}),
   PGPORT: target.port || '5432',
   PGDATABASE: maintenance,
   PGUSER: provisioner,
@@ -61,7 +71,7 @@ const psqlEnv = {
   PGSSLROOTCERT: caPath,
   PGCHANNELBINDING: 'require',
   PGCONNECT_TIMEOUT: '5',
-  STAGING_PROVISION_HOST: target.hostname,
+  STAGING_PROVISION_HOST: provisionHost,
   STAGING_PROVISION_USER: provisioner,
   STAGING_PROVISION_MAINTENANCE_DB: maintenance,
   STAGING_PROVISION_APPLICATION_SCRAM: scramVerifier(applicationPassword),
@@ -69,7 +79,7 @@ const psqlEnv = {
   STAGING_TEST_DATABASE_IDENTITY: marker
 };
 function provision(overrides = {}, input) {
-  return spawnSync(process.env.STAGING_PROVISION_TEST_PSQL || 'psql', ['-X', '-q', '-f', input ? '-' : scriptPath], {
+  return spawnSync(process.env.STAGING_PROVISION_TEST_PSQL || 'psql', ['-X', '-w', '-q', '-f', input ? '-' : scriptPath], {
     encoding: 'utf8', env: { ...psqlEnv, ...overrides }, timeout: 30000, input
   });
 }
@@ -126,6 +136,21 @@ try {
     'SELECT datacl, datallowconn FROM pg_database WHERE datname=$1', [name]
   )).rows[0];
   const maintenanceAcl = await readDatabaseAcl(maintenance);
+  // Wrong CA and (on the Neon-shaped loopback test peer) wrong host must
+  // fail before the script is permitted to create anything.
+  const wrongCa = process.env.STAGING_PROVISION_TEST_WRONG_CA_FILE;
+  if (wrongCa) {
+    const denied = provision({ PGSSLROOTCERT: wrongCa, SSL_CERT_FILE: wrongCa });
+    assert.notEqual(denied.status, 0);
+    assert.match(denied.stderr || '', /certificate|SSL error/i);
+    assert.equal(await readDatabaseAcl(database), undefined);
+  }
+  if (neonAlias) {
+    const denied = provision({ PGHOST: 'phase6-wrong-host.neon.tech', STAGING_PROVISION_HOST: 'phase6-wrong-host.neon.tech' });
+    assert.notEqual(denied.status, 0);
+    assert.match(denied.stderr || '', /certificate|does not match/i);
+    assert.equal(await readDatabaseAcl(database), undefined);
+  }
   for (const wrongTarget of [
     { STAGING_PROVISION_HOST: 'wrong.example.invalid' },
     { STAGING_PROVISION_MAINTENANCE_DB: 'wrong_maintenance_test' },

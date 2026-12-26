@@ -247,12 +247,14 @@ export default {
     try {
       const timestamp = String(Math.floor(Date.now() / 1000));
       const bodyHash = hex(await crypto.subtle.digest('SHA-256', bytes));
-      const payload = workerSigningPayload(timestamp, method, pathname, WORKER_AUDIENCE, bodyHash);
+      const nonce = makeRandomToken();
+      const payload = workerSigningPayload(timestamp, method, pathname, WORKER_AUDIENCE, bodyHash, nonce);
       const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
       const signature = hex(await crypto.subtle.sign('HMAC', key, encoder.encode(payload)));
       const headers = {
         [WORKER_HEADERS.timestamp]: timestamp,
         [WORKER_HEADERS.audience]: WORKER_AUDIENCE,
+        [WORKER_HEADERS.nonce]: nonce,
         [WORKER_HEADERS.signature]: signature
       };
       if (method === 'POST') headers['Content-Type'] = 'application/json';

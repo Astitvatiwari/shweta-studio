@@ -18,13 +18,32 @@
 \getenv application_verifier STAGING_PROVISION_APPLICATION_SCRAM
 \getenv fixture_marker STAGING_TEST_DATABASE_IDENTITY
 
--- 1. Refuse an existing target or wrong connection before creating the database.
+-- 1. Reconnect with explicit libpq verification before any mutation. Never
+-- infer client TLS from pg_stat_ssl on Neon: its TLS terminates at the proxy.
+-- Initial invocation must also use verify-full and required channel binding.
+SELECT (:'HOST' = :'expected_host' AND :'expected_host' ~ '^[A-Za-z0-9.-]+$'
+  AND :'PORT' ~ '^[0-9]{1,5}$'
+  AND :'expected_provisioner' ~ '^[A-Za-z0-9_-]{1,63}$'
+  AND :'expected_maintenance_db' ~ '^[A-Za-z0-9_-]{1,63}$'
+  AND session_user = :'expected_provisioner' AND current_database() = :'expected_maintenance_db'
+) AS reconnect_ok, (:'expected_host' ~* '\.neon\.tech$') AS neon_proxy \gset
+\if :reconnect_ok
+\else
+DO $$ BEGIN RAISE EXCEPTION 'Staging provisioning preflight rejected the connection or inputs'; END $$;
+\endif
+SELECT format('postgresql://%s@%s:%s/%s?sslmode=verify-full&channel_binding=require&gssencmode=disable%s',
+  :'expected_provisioner', :'expected_host', :'PORT', :'expected_maintenance_db',
+  CASE WHEN :'neon_proxy'::boolean THEN '&sslrootcert=system' ELSE '' END) AS verified_conninfo \gset
+\connect -reuse-previous=off :verified_conninfo
+\unset verified_conninfo
+
+-- Refuse an existing target or wrong connection before creating the database.
 SELECT (:'HOST' = :'expected_host' AND :'expected_host' ~ '^[A-Za-z0-9.-]+$'
   AND session_user = :'expected_provisioner' AND current_user = session_user
   AND current_user NOT IN ('shweta_checkout_fixture_app', 'shweta_checkout_fixture_migration')
   AND current_database() = :'expected_maintenance_db'
   AND current_database() <> 'shweta_studio_checkout_test'
-  AND EXISTS (SELECT 1 FROM pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl)
+  AND (:'neon_proxy'::boolean OR EXISTS (SELECT 1 FROM pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl))
   AND NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'shweta_studio_checkout_test')
   AND NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname IN ('shweta_checkout_fixture_app', 'shweta_checkout_fixture_migration'))
   AND :'fixture_marker' ~ '^[A-Za-z0-9_-]{32,128}$'
@@ -48,7 +67,7 @@ ALTER DATABASE shweta_studio_checkout_test ALLOW_CONNECTIONS true;
 SELECT (:'HOST' = :'expected_host'
   AND current_database() = 'shweta_studio_checkout_test'
   AND session_user = :'expected_provisioner' AND current_user = session_user
-  AND EXISTS (SELECT 1 FROM pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl)
+  AND (:'neon_proxy'::boolean OR EXISTS (SELECT 1 FROM pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl))
   AND EXISTS (SELECT 1 FROM pg_database WHERE datname = current_database() AND datdba = current_user::regrole)
 ) AS approved_connection \gset
 \if :approved_connection
@@ -102,6 +121,44 @@ INSERT INTO shweta_fixture_meta.database_identity (identity_key, identity_value)
 \unset fixture_marker
 GRANT USAGE ON SCHEMA shweta_fixture_meta TO shweta_checkout_fixture_migration, shweta_checkout_fixture_app;
 GRANT SELECT ON shweta_fixture_meta.database_identity TO shweta_checkout_fixture_migration, shweta_checkout_fixture_app;
+
+-- BEGIN WORKER NONCE LEDGER
+CREATE TABLE shweta_fixture_meta.worker_nonces (
+  nonce text PRIMARY KEY CHECK (nonce ~ '^[0-9a-f]{64}$'),
+  expires_at bigint NOT NULL
+);
+CREATE INDEX worker_nonces_expiry_idx ON shweta_fixture_meta.worker_nonces (expires_at);
+REVOKE ALL ON shweta_fixture_meta.worker_nonces FROM PUBLIC;
+-- Serialize short claims in this dedicated database. Expire only when the
+-- timestamp can no longer be accepted. The cap fails closed under saturation.
+CREATE FUNCTION shweta_fixture_meta.claim_worker_nonce(p_nonce text, p_timestamp bigint)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $claim$
+DECLARE
+  now_seconds bigint;
+BEGIN
+  IF p_nonce IS NULL OR p_nonce !~ '^[0-9a-f]{64}$' OR p_timestamp IS NULL
+      OR p_timestamp NOT BETWEEN 1000000000 AND 9999999999 THEN
+    RETURN false;
+  END IF;
+  PERFORM pg_advisory_xact_lock(1937203201, 1);
+  now_seconds := floor(extract(epoch FROM clock_timestamp()))::bigint;
+  IF p_timestamp < now_seconds - 60 OR p_timestamp > now_seconds + 60 THEN
+    RETURN false;
+  END IF;
+  DELETE FROM shweta_fixture_meta.worker_nonces WHERE expires_at < now_seconds;
+  IF (SELECT count(*) FROM shweta_fixture_meta.worker_nonces) >= 4096 THEN
+    RETURN false;
+  END IF;
+  INSERT INTO shweta_fixture_meta.worker_nonces(nonce, expires_at)
+    VALUES (p_nonce, p_timestamp + 60)
+    ON CONFLICT (nonce) DO NOTHING;
+  RETURN FOUND;
+END;
+$claim$;
+REVOKE ALL ON FUNCTION shweta_fixture_meta.claim_worker_nonce(text,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION shweta_fixture_meta.claim_worker_nonce(text,bigint) TO shweta_checkout_fixture_app;
+-- END WORKER NONCE LEDGER
 
 -- 5. Reject elevated memberships and effective write/DDL privileges before commit.
 DO $verify$

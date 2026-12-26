@@ -4,6 +4,7 @@ export const WORKER_SIGNATURE_WINDOW_SECONDS = 60;
 export const WORKER_HEADERS = Object.freeze({
   timestamp: 'x-shweta-worker-timestamp',
   audience: 'x-shweta-worker-audience',
+  nonce: 'x-shweta-worker-nonce',
   signature: 'x-shweta-worker-signature'
 });
 
@@ -15,6 +16,6 @@ export function isWorkerJson(contentType) {
   return /^application\/json\s*(?:;\s*charset\s*=\s*(?:utf-8|"utf-8")\s*)?$/i.test(contentType ?? '');
 }
 
-export function workerSigningPayload(timestamp, method, pathname, audience, bodyHash) {
-  return JSON.stringify(['shweta-staging-worker-v1', timestamp, method, pathname, audience, bodyHash]);
+export function workerSigningPayload(timestamp, method, pathname, audience, bodyHash, nonce) {
+  return JSON.stringify(['shweta-staging-worker-v2', timestamp, method, pathname, audience, bodyHash, nonce]);
 }
