@@ -113,7 +113,7 @@ test('Worker routes all requests through auth middleware and keeps the public lo
   assert.equal(config.workers_dev, false);
   assert.equal(config.preview_urls, false);
   assert.equal(config.routes, undefined);
-  assert.equal(config.vars.GOOGLE_CLIENT_ID, 'SET_AFTER_GOOGLE_PERSONAL_MODE_CLIENT_CREATION');
+  assert.equal(config.vars.GOOGLE_CLIENT_ID, '885637224681-s9060orpolhsdbuapo4gnbg5gd96b9k4.apps.googleusercontent.com');
   assert.deepEqual(Object.keys(config.vars).sort(), ['GOOGLE_CLIENT_ID', 'STAGING_API_ORIGIN', 'STAGING_WORKER_AUDIENCE']);
   assert.equal(config.secrets, undefined);
   assert.deepEqual(names, ['404.html', 'index.html', 'login.css', 'login.html', 'login.js', 'robots.txt', 'smoke.js']);
