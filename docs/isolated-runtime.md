@@ -199,12 +199,15 @@ returned in Worker responses, logged, stored in the repository or exposed to
 browser JavaScript after the credential callback. Signing out clears the
 session cookie. Expired sessions must sign in again.
 
-The Google Client ID is public, not a client secret. The checked-in
-`GOOGLE_CLIENT_ID` value is a configuration placeholder that must be replaced
-with the actual Web OAuth Client ID before deployment. This GIS ID-token flow
-does not exchange authorization codes and does not need a Google OAuth client
-secret. Do not request Google Drive, Gmail, Calendar or other Google API scopes;
-the authentication-only identity claims are sufficient.
+The Google Client ID is public, not a client secret. `wrangler.staging.jsonc`
+is configured with the Web application OAuth Client ID created for the
+Personal-mode app. Treat this as public configuration, not a credential. The
+current GIS ID-token flow does not exchange authorization codes and does not
+need a Google OAuth client secret. A client secret was rotated during setup;
+the old exposed secret was disabled and deleted. The replacement secret is not
+used by this flow and must not be placed in Git, Wrangler vars or browser assets.
+Do not request Google Drive, Gmail, Calendar or other Google API scopes; the
+authentication-only identity claims are sufficient.
 
 Create the Google Auth Platform application in **Personal mode** while signed
 in as `astitvatiwariyash@gmail.com`. Personal mode is intended for this
@@ -252,15 +255,14 @@ enabling paid Google Cloud products or associating a billing account.
    Gmail. Create the Google Auth Platform app in Personal mode only after
    re-confirming that creator identity. If Personal mode is unavailable, stop;
    do not choose External or Internal as a substitute.
-3. Find the account's configured Cloudflare `workers.dev` subdomain. Create a
-   Web application OAuth Client ID and register only the exact planned Worker
-   origin as its Authorized JavaScript origin. No redirect URIs or additional
-   Google API scopes are needed. If the domain cannot be authorized, stop
-   without using production DNS or another domain.
-4. Replace the public `GOOGLE_CLIENT_ID` placeholder in
-   `wrangler.staging.jsonc` with the created client ID through a separate
-   reviewed branch commit. The ID is public; never include the generated
-   Google OAuth client secret.
+3. The Google Auth Platform app has been created in Personal mode under the
+   allowlisted account. Its Web application OAuth Client ID is configured with
+   the planned exact `workers.dev` origin as its Authorized JavaScript origin;
+   redirect URIs and additional Google API scopes are not used.
+4. The public `GOOGLE_CLIENT_ID` is now populated in
+   `wrangler.staging.jsonc` and asserted by the staging Worker test. Never
+   include the generated Google OAuth client secret in source, build output,
+   browser assets or logs.
 5. Deploy only the reviewed feature-branch commit, only after separate
    deployment authorization. Keep `workers_dev: false` and
    `preview_urls: false`. Do not configure public routes, custom domains,
