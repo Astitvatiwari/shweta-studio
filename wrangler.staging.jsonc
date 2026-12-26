@@ -13,6 +13,6 @@
   "vars": {
     "STAGING_API_ORIGIN": "https://shweta-studio-checkout-fixture-api.onrender.com",
     "STAGING_WORKER_AUDIENCE": "shweta-studio-checkout-fixture",
-    "GOOGLE_CLIENT_ID": "SET_AFTER_GOOGLE_PERSONAL_MODE_CLIENT_CREATION"
+    "GOOGLE_CLIENT_ID": "885637224681-s9060orpolhsdbuapo4gnbg5gd96b9k4.apps.googleusercontent.com"
   }
 }
