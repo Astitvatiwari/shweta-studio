@@ -1,0 +1,27 @@
+name: Staging fixture provisioning preflight
+on:
+  push:
+    branches: [fix/cart-inventory-verification]
+    paths:
+      - .github/workflows/staging-fixture-provision-once.yml
+permissions: {}
+concurrency:
+  group: shweta-staging-fixture-provision-once
+  cancel-in-progress: false
+jobs:
+  preflight:
+    if: github.repository == 'Astitvatiwari/shweta-studio' && github.ref == 'refs/heads/fix/cart-inventory-verification'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      NEON_HOST: ep-shiny-resonance-bsehp8dv.c-7.ap-southeast-1.aws.neon.tech
+    steps:
+      - name: Verify Linux DNS and trusted PostgreSQL TLS endpoint
+        shell: bash
+        run: |
+          set -eu
+          getent ahosts "$NEON_HOST" >/dev/null
+          echo 'Dedicated direct endpoint DNS: PASS'
+          timeout 30 openssl s_client -starttls postgres -connect "$NEON_HOST:5432" -servername "$NEON_HOST" -verify_hostname "$NEON_HOST" -verify_return_error -CAfile /etc/ssl/certs/ca-certificates.crt </dev/null >/dev/null 2>&1
+          echo 'PostgreSQL TLS certificate and hostname: PASS'
+          echo 'No database authentication, channel-binding assertion or mutation performed.'
