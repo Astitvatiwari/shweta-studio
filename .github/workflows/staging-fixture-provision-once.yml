@@ -1,4 +1,4 @@
-name: Staging fixture provisioning preflight
+name: Staging fixture secure provisioning
 on:
   push:
     branches: [fix/cart-inventory-verification]
@@ -9,19 +9,110 @@ concurrency:
   group: shweta-staging-fixture-provision-once
   cancel-in-progress: false
 jobs:
-  preflight:
-    if: github.repository == 'Astitvatiwari/shweta-studio' && github.ref == 'refs/heads/fix/cart-inventory-verification'
+  provision:
+    if: github.repository == 'Astitvatiwari/shweta-studio' && github.ref == 'refs/heads/fix/cart-inventory-verification' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 30
+    environment: staging-fixture-provision-once
     env:
-      NEON_HOST: ep-shiny-resonance-bsehp8dv.c-7.ap-southeast-1.aws.neon.tech
+      STAGING_PROVISION_HOST: ep-shiny-resonance-bsehp8dv.c-7.ap-southeast-1.aws.neon.tech
+      STAGING_PROVISION_USER: neondb_owner
+      STAGING_PROVISION_MAINTENANCE_DB: neondb
+      PGSSLMODE: verify-full
+      PGSSLROOTCERT: system
+      PGCHANNELBINDING: require
+      PGGSSENCMODE: disable
+      PGCONNECT_TIMEOUT: 15
     steps:
-      - name: Verify Linux DNS and trusted PostgreSQL TLS endpoint
+      - name: Retrieve immutable reviewed application and prepare native tools
         shell: bash
         run: |
-          set -eu
-          getent ahosts "$NEON_HOST" >/dev/null
-          echo 'Dedicated direct endpoint DNS: PASS'
-          timeout 30 openssl s_client -starttls postgres -connect "$NEON_HOST:5432" -servername "$NEON_HOST" -verify_hostname "$NEON_HOST" -verify_return_error -CAfile /etc/ssl/certs/ca-certificates.crt </dev/null >/dev/null 2>&1
-          echo 'PostgreSQL TLS certificate and hostname: PASS'
-          echo 'No database authentication, channel-binding assertion or mutation performed.'
+          set -euo pipefail
+          git init reviewed
+          git -C reviewed fetch --depth=1 https://github.com/Astitvatiwari/shweta-studio.git d00ca839c19a22589c5a023b61da8d67e1e0e56e
+          git -C reviewed checkout --detach FETCH_HEAD
+          test "$(git -C reviewed rev-parse HEAD)" = d00ca839c19a22589c5a023b61da8d67e1e0e56e
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends postgresql-client ca-certificates
+          test "$(psql --version | awk '{print $3}' | cut -d. -f1)" -ge 16
+          docker build --target build -t shweta-fixture-migration:reviewed reviewed
+      - name: Verify authenticated strict endpoint and provision isolated fixture
+        shell: bash
+        env:
+          PGPASSWORD: ${{ secrets.STAGING_PROVISION_PASSWORD }}
+          STAGING_FIXTURE_APP_PASSWORD: ${{ secrets.STAGING_FIXTURE_APP_PASSWORD }}
+          STAGING_FIXTURE_MIGRATION_PASSWORD: ${{ secrets.STAGING_FIXTURE_MIGRATION_PASSWORD }}
+          STAGING_TEST_DATABASE_IDENTITY: ${{ secrets.STAGING_TEST_DATABASE_IDENTITY }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, sys, re, hashlib, hmac, base64, secrets, subprocess
+          e = os.environ.copy()
+          assert e.get("PGPASSWORD"), "Missing provisioner credential"
+          for name in ("STAGING_FIXTURE_APP_PASSWORD", "STAGING_FIXTURE_MIGRATION_PASSWORD", "STAGING_TEST_DATABASE_IDENTITY"):
+              assert re.fullmatch(r"[a-f0-9]{64}", e.get(name, "")), "Invalid staging-only secret"
+          assert len(set(e[n] for n in ("STAGING_FIXTURE_APP_PASSWORD", "STAGING_FIXTURE_MIGRATION_PASSWORD", "STAGING_TEST_DATABASE_IDENTITY"))) == 3
+          assert e["STAGING_PROVISION_HOST"] == "ep-shiny-resonance-bsehp8dv.c-7.ap-southeast-1.aws.neon.tech"
+          conn = "host=" + e["STAGING_PROVISION_HOST"] + " port=5432 dbname=neondb user=neondb_owner sslmode=verify-full sslrootcert=system channel_binding=require gssencmode=disable connect_timeout=15"
+          cmd = ["psql","-X","-w","-q","-v","ON_ERROR_STOP=1",conn]
+          probe = subprocess.run(cmd + ["-At","-c","SELECT current_database() = 'neondb' AND session_user = 'neondb_owner' AND current_user = session_user"],env=e,capture_output=True,text=True)
+          if probe.returncode != 0 or probe.stdout.strip() != "t":
+              sys.exit("Authenticated strict TLS/channel-binding or database identity check failed; no provisioning executed")
+          print("Authenticated strict TLS, hostname verification and mandatory channel binding: PASS", flush=True)
+          def verifier(p):
+              salt = secrets.token_bytes(16)
+              n = 4096
+              salted = hashlib.pbkdf2_hmac("sha256", p.encode(), salt, n)
+              client = hmac.digest(salted, b"Client Key", "sha256")
+              stored = hashlib.sha256(client).digest()
+              server = hmac.digest(salted, b"Server Key", "sha256")
+              b64 = lambda x: base64.b64encode(x).decode()
+              return f"SCRAM-SHA-256${n}:{b64(salt)}${b64(stored)}:{b64(server)}"
+          e["STAGING_PROVISION_APPLICATION_SCRAM"] = verifier(e.pop("STAGING_FIXTURE_APP_PASSWORD"))
+          e["STAGING_PROVISION_MIGRATION_SCRAM"] = verifier(e.pop("STAGING_FIXTURE_MIGRATION_PASSWORD"))
+          result = subprocess.run(cmd + ["-f","reviewed/db/staging-checkout-provisioning.sql"],env=e,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+          if result.returncode:
+              sys.exit("Provisioning SQL failed; stop and inspect isolated resource state without retrying")
+          print("Isolated database, roles, immutable marker and nonce ledger: PASS")
+          PY
+      - name: Initialize and migrate with native migration-only identity
+        shell: bash
+        env:
+          STAGING_FIXTURE_APP_PASSWORD: ${{ secrets.STAGING_FIXTURE_APP_PASSWORD }}
+          STAGING_FIXTURE_MIGRATION_PASSWORD: ${{ secrets.STAGING_FIXTURE_MIGRATION_PASSWORD }}
+          STAGING_TEST_DATABASE_IDENTITY: ${{ secrets.STAGING_TEST_DATABASE_IDENTITY }}
+          STAGING_TEST_CLOUDFLARE_PROXY_SIGNING_SECRET: ${{ secrets.STAGING_TEST_CLOUDFLARE_PROXY_SIGNING_SECRET }}
+          STAGING_TEST_DATABASE_HOST: ep-shiny-resonance-bsehp8dv.c-7.ap-southeast-1.aws.neon.tech
+          STAGING_TEST_DATABASE_NAME: shweta_studio_checkout_test
+          STAGING_TEST_DATABASE_USER: shweta_checkout_fixture_app
+          STAGING_TEST_MIGRATION_USER: shweta_checkout_fixture_migration
+          STAGING_TEST_ROLE_MODE: separate
+          STAGING_TEST_CLOUDFLARE_WORKER_AUDIENCE: shweta-studio-checkout-fixture
+          SHWETA_RUNTIME_MODE: staging-fixture
+          SHWETA_STAGING_TEST_FIXTURE: enabled
+          SHWETA_DEPLOYMENT_ENV: staging
+          NODE_ENV: production
+          STORAGE_BACKEND: postgres
+          DATABASE_PROVIDER: neon
+          DATABASE_DRIVER: pg-native
+          RENDER: 'true'
+          RENDER_SERVICE_NAME: shweta-studio-checkout-fixture-api
+        run: |
+          set -euo pipefail
+          test "${#STAGING_TEST_CLOUDFLARE_PROXY_SIGNING_SECRET}" -eq 64
+          export STAGING_TEST_DATABASE_URL="postgresql://$STAGING_TEST_DATABASE_USER:$STAGING_FIXTURE_APP_PASSWORD@$STAGING_TEST_DATABASE_HOST/$STAGING_TEST_DATABASE_NAME?sslmode=verify-full&sslrootcert=system&channel_binding=require"
+          export STAGING_TEST_MIGRATION_URL="postgresql://$STAGING_TEST_MIGRATION_USER:$STAGING_FIXTURE_MIGRATION_PASSWORD@$STAGING_TEST_DATABASE_HOST/$STAGING_TEST_DATABASE_NAME?sslmode=verify-full&sslrootcert=system&channel_binding=require"
+          docker run --rm -v "$PWD/reviewed:/fixture-src:ro" -w /workspace \
+            -e STAGING_TEST_DATABASE_URL -e STAGING_TEST_MIGRATION_URL -e STAGING_TEST_DATABASE_IDENTITY \
+            -e STAGING_TEST_CLOUDFLARE_PROXY_SIGNING_SECRET -e STAGING_TEST_DATABASE_HOST -e STAGING_TEST_DATABASE_NAME \
+            -e STAGING_TEST_DATABASE_USER -e STAGING_TEST_MIGRATION_USER -e STAGING_TEST_ROLE_MODE \
+            -e STAGING_TEST_CLOUDFLARE_WORKER_AUDIENCE -e SHWETA_RUNTIME_MODE -e SHWETA_STAGING_TEST_FIXTURE \
+            -e SHWETA_DEPLOYMENT_ENV -e NODE_ENV -e STORAGE_BACKEND -e DATABASE_PROVIDER -e DATABASE_DRIVER \
+            -e RENDER -e RENDER_SERVICE_NAME -e PGSSLMODE -e PGSSLROOTCERT -e PGCHANNELBINDING -e PGGSSENCMODE \
+            shweta-fixture-migration:reviewed bash -eu -c 'cp -a /fixture-src/. /workspace/; node scripts/initialize-staging-test-db.js && npm run db:migrate' >/dev/null 2>&1 || { echo 'Migration failed; stop and inspect isolated resource state'; exit 1; }
+          echo 'Native migration identity initialization and migrations: PASS'
+          unset STAGING_TEST_MIGRATION_URL STAGING_TEST_DATABASE_URL
+          export PGPASSWORD="$STAGING_FIXTURE_APP_PASSWORD"
+          result="$(psql -X -w -qAt -v ON_ERROR_STOP=1 "host=$STAGING_TEST_DATABASE_HOST port=5432 dbname=$STAGING_TEST_DATABASE_NAME user=$STAGING_TEST_DATABASE_USER sslmode=verify-full sslrootcert=system channel_binding=require gssencmode=disable" -c "SELECT current_database() = 'shweta_studio_checkout_test' AND current_user = 'shweta_checkout_fixture_app' AND EXISTS (SELECT 1 FROM public.schema_migrations)" 2>/dev/null)"
+          test "$result" = t
+          echo 'Separate application role authenticated with mandatory channel binding and migration visibility: PASS'
